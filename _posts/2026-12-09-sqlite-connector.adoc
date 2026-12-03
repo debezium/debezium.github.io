@@ -1,16 +1,16 @@
 ---
 layout: post
-title:  "Change Data Capture for SQLite: My Google Summer of Code Journey with Debezium"
-date:   2026-11-19
+title:  "Change Data Capture for SQLite with Debezium"
+date:   2026-12-09
 tags: [ sqlite, cdc, connector, gsoc, embedded, debezium ]
 author: siddhantcvdi
 ---
 
-:imagesdir: /assets/images/2026-11-19-sqlite-connector-gsoc
+:imagesdir: /assets/images/2026-12-09-sqlite-connector
 
 SQLite is probably the database you use the most without ever thinking about it. It runs inside your browser, your phone, most desktop apps, aircraft software, and countless edge and IoT devices. It ships in billions of copies, and yet it has no server to run and nothing to configure. The whole database is a single tiny file that sits on your disk.
 
-That same simplicity makes it a surprisingly hard database to capture changes from. My Google Summer of Code 2026 project with Debezium was to build a connector that captures every insert, update, delete and schema change from a SQLite file and streams it out as a change event, the same way Debezium already does for Postgres or MySQL. The connector shipped as incubating in Debezium 3.7.
+That same simplicity makes it a surprisingly hard database to capture changes from. Over the summer of 2026, as part of Google Summer of Code, I built a Debezium connector that captures every insert, update, delete and schema change from a SQLite file and streams it out as a change event, the same way Debezium already does for Postgres or MySQL. The connector shipped as incubating in Debezium 3.7.
 
 The catch is that SQLite gives you almost nothing to build a change stream on. This post is about how I built it, the design I threw away, the simple idea that replaced it, and the bugs that showed me the simple idea was not so simple.
 
@@ -32,7 +32,7 @@ So the first question of the project was not "how do I read SQLite's change log"
 
 My first plan was to read SQLite's WAL file directly. It looked like the clean option. The connector would never touch the database, and it would work the same way Debezium follows the Postgres or MySQL logs. I mapped out the WAL format, the page layout, and the record format in my design.
 
-The more I mapped, the bigger the job got. The WAL only holds changed pages. To turn a page back into a row, the connector would have to rebuild SQLite's B-tree and record parser in Java, and keep that copy correct with every new SQLite release.
+The more I mapped, the bigger the job got. The WAL only holds changed pages. To turn a page back into a row, the connector would have to rebuild SQLite's B-tree and record parser in Java, and ship all of that within a single summer.
 
 image::wal-parsing-road-not-taken.png[The WAL parsing road I did not take,380]
 
@@ -48,7 +48,23 @@ So I made it official. A few pull requests later the generator moved out of the 
 
 For each table that you want to watch, the connector installs three triggers, one each for insert, update, and delete. Each trigger writes one row into an internal table called `_debezium_cdc_log`.
 
-image::capture-pipeline.png[An application writes to a table. An AFTER trigger writes a row to _debezium_cdc_log in the same transaction. The connector polls the log, sends change events through Kafka Connect or Debezium Server to a sink, and deletes rows up to the committed offset.,760]
+[source.animated,mermaid]
+----
+graph LR
+    APP[Application] e1@-->|INSERT / UPDATE / DELETE| T
+    subgraph DB["app.db (one transaction)"]
+        T[(customers)] e2@-->|AFTER trigger| LOG[(_debezium_cdc_log)]
+    end
+    LOG e3@-->|poll change_id > offset| C[SQLite connector]
+    C e4@-->|change events| RT[Kafka Connect / Debezium Server / embedded engine]
+    RT e5@--> SINK[(Sink)]
+    C -.->|delete up to committed offset| LOG
+    e1@{ animate: true }
+    e2@{ animate: true }
+    e3@{ animate: true }
+    e4@{ animate: true }
+    e5@{ animate: true }
+----
 
 This is the update trigger for a small `customers` table, slightly simplified:
 
@@ -114,7 +130,7 @@ The log would grow forever if nothing cleaned it up, so the connector deletes ol
 
 During the review, my mentors also pointed out that my first version stopped the whole connector if a compaction failed. Compaction only saves space, so now it logs a warning and tries again on the next poll.
 
-== One more surprise: types
+== One more surprise: type affinity
 
 Unlike most databases, SQLite does not force a column to hold one type. A column meant for numbers can happily hold text in one row and something else in the next. Fun fact: you can define a column of type Apple, Siddhant, or even ✨Proxima Centauri✨, and SQLite will accept it.
 
@@ -124,11 +140,11 @@ Debezium expects each column to have one predictable shape. SQLite does have a r
 
 That leaves values that do not fit their column. The connector can reject the value, write a null with a warning, or use a placeholder if you opt in. Small feature on the surface, and a real design puzzle underneath.
 
-== What Google Summer of Code taught me
+== Growing in the Debezium community
 
 The fastest way to get something right was almost always to find how an existing connector already solved the same thing, and to follow it rather than invent my own version.
 
-The best part was the people. Working with the team, and especially my mentors Giovanni and Vincenzo, was a joy. They listened to every approach I brought and, instead of simply approving or rejecting it, pushed me to think further into it. You have already seen how much better the connector got from their reviews. That is also how I ended up deep inside a database, learning about B-trees, file formats, concurrency, and transactions, all things I had only used from the outside.
+The best part is the community behind Debezium. Working with them, and especially with my mentors Giovanni and Vincenzo, has been a joy. They listened to every approach I brought and, instead of simply approving or rejecting it, pushed me to think further into it. You have already seen how much better the connector got from their reviews. That is also how I ended up deep inside a database, learning about B-trees, file formats, concurrency, and transactions, all things I had only used from the outside.
 
 Near the end, I got the chance to present my work to the community. I was thrilled, and then my social anxiety showed up right on cue. I decided to face it. The day before the talk I did a full dry run with no script, from memory, and that one run did more for my nerves than anything else. I gave the talk and walked away proud of it.
 
@@ -142,7 +158,9 @@ The connector is incubating, and you should know its limits before you use it:
 - **The connector must run on the same host as the writer**, with direct access to the file on a local filesystem. Network filesystems are not supported.
 - **One connector captures one database file**, with a single task.
 
-== Try it, and what comes next
+== Try it
+
+=== With Kafka Connect
 
 The smallest configuration is just a file path and a topic prefix:
 
@@ -160,6 +178,87 @@ The smallest configuration is just a file path and a topic prefix:
 
 The https://github.com/debezium/debezium-examples/tree/main/tutorial#using-sqlite[tutorial example] runs it end to end, and the https://debezium.io/documentation/reference/connectors/sqlite.html[connector documentation] covers every option.
 
-There is plenty ahead: a lighter, trigger-free way to record changes, support for related databases like Turso, and even exploring whether the whole thing can run in the browser through WebAssembly.
+=== As a sidecar with the embedded engine
 
-If you want to try the connector, read the code, or contribute at https://github.com/debezium/debezium-connector-sqlite[debezium/debezium-connector-sqlite], and there is a dedicated SQLite community channel on https://debezium.zulipchat.com/[Zulip]. Showing the work to the community, and hearing back from it, is in the end what turns a summer project into a real product.
+Kafka Connect is not always the right fit for SQLite. The database usually lives next to a single application, often on a device or in a container, and the connector has to run on the same host anyway. A natural shape for that is a sidecar: a small Java process that shares a volume with the application, runs the connector through the https://debezium.io/documentation/reference/development/engine.html[Debezium embedded engine], and forwards every change to Kafka.
+
+[source.animated,mermaid]
+----
+graph LR
+    subgraph POD[Same host or pod]
+        APP[Application] e1@-->|writes| DBF[(/data/app.db)]
+        DBF e2@-->|reads| SC[Sidecar: embedded engine]
+    end
+    SC e3@-->|change events| K[(Kafka)]
+    e1@{ animate: true }
+    e2@{ animate: true }
+    e3@{ animate: true }
+----
+
+The sidecar needs the `debezium-embedded` and `debezium-connector-sqlite` artifacts, plus `kafka-clients` for the producer. The whole program fits on one screen:
+
+[source,java]
+----
+public class SQLiteSidecar {
+
+    public static void main(String[] args) throws Exception {
+        Properties props = new Properties();
+        props.setProperty("name", "sqlite-sidecar");
+        props.setProperty("connector.class", "io.debezium.connector.sqlite.SQLiteSourceConnector");
+        props.setProperty("topic.prefix", "sqlite");
+        props.setProperty("database.file.path", "/data/app.db");
+        // Offsets live next to the sidecar, so a restart resumes where it stopped
+        props.setProperty("offset.storage", "org.apache.kafka.connect.storage.FileOffsetBackingStore");
+        props.setProperty("offset.storage.file.filename", "/state/offsets.dat");
+        props.setProperty("offset.flush.interval.ms", "1000");
+
+        Properties producerProps = new Properties();
+        producerProps.setProperty("bootstrap.servers", System.getenv("KAFKA_BOOTSTRAP_SERVERS"));
+        producerProps.setProperty("key.serializer", StringSerializer.class.getName());
+        producerProps.setProperty("value.serializer", StringSerializer.class.getName());
+        KafkaProducer<String, String> producer = new KafkaProducer<>(producerProps);
+
+        DebeziumEngine<ChangeEvent<String, String>> engine = DebeziumEngine.create(Json.class)
+                .using(props)
+                .notifying((records, committer) -> {
+                    for (ChangeEvent<String, String> record : records) {
+                        producer.send(new ProducerRecord<>(record.destination(), record.key(), record.value()));
+                    }
+                    // Only mark the batch as processed once Kafka has it
+                    producer.flush();
+                    for (ChangeEvent<String, String> record : records) {
+                        committer.markProcessed(record);
+                    }
+                    committer.markBatchFinished();
+                })
+                .build();
+
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            try {
+                engine.close();
+            }
+            catch (IOException e) {
+                // ignore on shutdown
+            }
+            producer.close();
+        }));
+
+        engine.run();
+    }
+}
+----
+
+Marking records as processed only after `producer.flush()` matters more than it looks. Remember that the connector deletes log rows only up to the committed offset. Because the sidecar commits only what Kafka has acknowledged, a crash between reading and sending replays those rows instead of losing them.
+
+In Docker Compose or Kubernetes, the application and the sidecar mount the same volume for `/data`, and the sidecar gets a second small volume for `/state`. The application does not change at all: it keeps writing to its file, and the changes show up in Kafka.
+
+== What comes next
+
+The connector works today, but there is plenty of room to grow:
+
+- **A trigger-free capture path.** SQLite has a pre-update hook that sees every row change from inside the library. A small native extension built on it could record changes without per-table triggers. That would remove the short schema-change window described above and make each write cheaper. This is the C extension idea from the start of the project, now with a clear reason to exist.
+- **SQLite in the browser.** SQLite compiled to WebAssembly already powers local-first web apps, with the database stored in the browser's private file system. The triggers are plain SQL, so the capture side would work there unchanged. The open question is the reader: whether a lightweight reader can run next to the page and ship changes to a backend, turning a browser tab into a change data source.
+- **Related databases.** Turso and libSQL build on the SQLite format and have their own change capture. Supporting them would bring the same Debezium events to a new group of users.
+- **Fewer limitations.** Capturing several database files from one connector, and reacting to schema changes faster, are both on the list.
+
+If you want to try the connector, read the code, or contribute, head to https://github.com/debezium/debezium-connector-sqlite[debezium/debezium-connector-sqlite]. There is also a dedicated SQLite community channel on https://debezium.zulipchat.com/[Zulip]. Showing the work to the community, and hearing back from it, is in the end what turns a summer project into a real product.
