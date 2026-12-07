@@ -876,10 +876,15 @@
 <li><a href="#mongodb-sink-architecture">Architecture and how it works</a></li>
 <li><a href="#mongodb-sink-limitations">Limitations</a></li>
 <li><a href="#quick-start">Quick Start (using Kafka Connect)</a></li>
-<li><a href="#mongodb-sink-configuration">Configuration</a></li>
+<li><a href="#mongodb-sink-configuration">Configuration</a>
+<ul class="sectlevel2">
+<li><a href="#mongodb-sink-error-handling">Error handling and dead letter queues</a></li>
+</ul>
+</li>
 <li><a href="#mongodb-sink-examples">Example configuration</a></li>
 <li><a href="#mongodb-sink-monitoring">Monitoring</a></li>
 <li><a href="#mongodb-sink-key-field-mapping">Key field mapping</a></li>
+<li><a href="#mongodb-sink-delivery-semantics">Delivery semantics</a></li>
 <li><a href="#mongodb-sink-cloudevents">Using CloudEvents with Debezium MongoDB Sink Connector</a></li>
 </ul>
 </div>
@@ -982,7 +987,8 @@ The document key serves as a unique identifier for the document, ensuring that u
 </ul>
 </div>
 <div class="paragraph">
-<p>The connector cannot process change event messages from any other Debezium connectors, including the Debezium MongoDB source connector.</p>
+<p>The connector cannot process change event messages from any other Debezium connectors, including the Debezium MongoDB source connector.
+The connector supports both standard Debezium envelope records and flattened records (for example, records processed by the <code>ExtractNewRecordState</code> single message transform).</p>
 </div>
 </dd>
 <dt class="hdlist1">Schema evolution</dt>
@@ -1239,7 +1245,176 @@ This URI follows the standard MongoDB connection string format.</p>
 </tbody>
 </table>
 <table class="tableblock frame-all grid-all stretch">
-<caption class="title">Table 4. Common sink options</caption>
+<caption class="title">Table 4. Primary key configuration</caption>
+<colgroup>
+<col style="width: 30%;">
+<col style="width: 25%;">
+<col style="width: 45%;">
+</colgroup>
+<thead>
+<tr>
+<th class="tableblock halign-left valign-top">Property</th>
+<th class="tableblock halign-left valign-top">Default</th>
+<th class="tableblock halign-left valign-top">Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="mongodb-sink-property-primary-key-mode"></a><a href="#mongodb-sink-property-primary-key-mode"><code>primary.key.mode</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>record_key</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>Specifies how the connector resolves the <code>_id</code> field of the target MongoDB document from the event.</p>
+</div>
+<div class="dlist">
+<dl>
+<dt class="hdlist1"><code>none</code></dt>
+<dd>
+<p>No primary key is derived from the event. The connector generates a unique MongoDB <code>ObjectId</code> for each document&#8217;s <code>_id</code> field.</p>
+</dd>
+<dt class="hdlist1"><code>kafka</code></dt>
+<dd>
+<p>The connector uses the Kafka coordinates as the document <code>_id</code>. The <code>_id</code> is composed of the following fields:</p>
+<div class="ulist">
+<ul>
+<li>
+<p><code>__connect_topic</code></p>
+</li>
+<li>
+<p><code>__connect_partition</code></p>
+</li>
+<li>
+<p><code>__connect_offset</code></p>
+</li>
+</ul>
+</div>
+</dd>
+<dt class="hdlist1"><code>record_key</code></dt>
+<dd>
+<p>The connector derives the <code>_id</code> from the event&#8217;s record key. If the record key is a struct type, the <a href="#mongodb-sink-property-primary-key-fields"><code>primary.key.fields</code></a> property is optional and can restrict the <code>_id</code> to a subset of key fields.</p>
+</dd>
+<dt class="hdlist1"><code>record_value</code></dt>
+<dd>
+<p>The connector derives the <code>_id</code> from the event&#8217;s value. Set the <a href="#mongodb-sink-property-primary-key-fields"><code>primary.key.fields</code></a> property to specify which value fields to use; otherwise all fields are used.</p>
+</dd>
+<dt class="hdlist1"><code>record_header</code></dt>
+<dd>
+<p>The connector derives the <code>_id</code> from the event&#8217;s Kafka headers.</p>
+</dd>
+</dl>
+</div>
+<div class="admonitionblock note">
+<table>
+<tr>
+<td class="icon">
+<i class="fa icon-note" title="Note"></i>
+</td>
+<td class="content">
+<div class="paragraph">
+<p>When using <code>primary.key.mode=none</code> writes are not idempotent, because a new <code>ObjectId</code> is generated each time a record is processed.
+If the connector retries a record (for example, after a transient network error or a task restart), the re-delivered record produces a new document instead of overwriting the original.
+This may result in duplicate documents in the target collection.
+If you need exactly-once semantics for keyless data, use <code>kafka</code> mode instead.</p>
+</div>
+</td>
+</tr>
+</table>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="mongodb-sink-property-primary-key-fields"></a><a href="#mongodb-sink-property-primary-key-fields"><code>primary.key.fields</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>No default</p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>A comma-separated list of field names to use as the primary key.
+The interpretation depends on the <a href="#mongodb-sink-property-primary-key-mode"><code>primary.key.mode</code></a> setting:</p>
+</div>
+<div class="ulist">
+<ul>
+<li>
+<p>When <code>primary.key.mode</code> is <code>record_key</code>, restricts the <code>_id</code> to the specified subset of key fields.</p>
+</li>
+<li>
+<p>When <code>primary.key.mode</code> is <code>record_value</code>, specifies which value fields compose the <code>_id</code>.</p>
+</li>
+<li>
+<p>When <code>primary.key.mode</code> is <code>record_header</code>, specifies which header fields compose the <code>_id</code>.</p>
+</li>
+</ul>
+</div></div></td>
+</tr>
+</tbody>
+</table>
+<table class="tableblock frame-all grid-all stretch">
+<caption class="title">Table 5. Event handling configuration</caption>
+<colgroup>
+<col style="width: 30%;">
+<col style="width: 25%;">
+<col style="width: 45%;">
+</colgroup>
+<thead>
+<tr>
+<th class="tableblock halign-left valign-top">Property</th>
+<th class="tableblock halign-left valign-top">Default</th>
+<th class="tableblock halign-left valign-top">Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="mongodb-sink-property-delete-enabled"></a><a href="#mongodb-sink-property-delete-enabled"><code>delete.enabled</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>false</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>Specifies whether the connector processes <code>DELETE</code> events and removes the corresponding document from the target MongoDB collection.
+When a delete event is received and this property is set to <code>true</code>, the connector issues a <code>deleteOne</code> operation using the document&#8217;s <code>_id</code> as the filter.
+When set to <code>false</code> (the default), delete events and tombstone records are silently ignored.</p>
+</div>
+<div class="paragraph">
+<p>Deletes require <a href="#mongodb-sink-property-primary-key-mode"><code>primary.key.mode</code></a> to be set to <code>record_key</code>, <code>record_value</code>, or <code>record_header</code>, because the <code>_id</code> of the document to delete must be derived from the event.
+When <code>primary.key.mode</code> is <code>record_key</code>, the connector also treats a tombstone record as a delete of the document with the same key, so the document is removed even if the topic is compacted and only the tombstone remains.
+When <code>primary.key.mode</code> is <code>record_value</code> or <code>record_header</code>, tombstone records are ignored, and only <code>DELETE</code> events remove documents.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="mongodb-sink-property-truncate-enabled"></a><a href="#mongodb-sink-property-truncate-enabled"><code>truncate.enabled</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>false</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>Specifies whether the connector processes <code>TRUNCATE</code> events.
+When set to <code>true</code>, the connector clears the internal buffer for the affected collection and then issues a <code>deleteMany({})</code> command to remove all documents from the target MongoDB collection.</p>
+</div>
+<div class="admonitionblock warning">
+<table>
+<tr>
+<td class="icon">
+<i class="fa icon-warning" title="Warning"></i>
+</td>
+<td class="content">
+<div class="paragraph">
+<p>On large collections, <code>deleteMany({})</code> can generate significant oplog traffic and may impact MongoDB performance.
+Consider the implications before enabling this option in production environments with large collections.</p>
+</div>
+</td>
+</tr>
+</table>
+</div></div></td>
+</tr>
+</tbody>
+</table>
+<table class="tableblock frame-all grid-all stretch">
+<caption class="title">Table 6. Common sink options</caption>
 <colgroup>
 <col style="width: 30%;">
 <col style="width: 25%;">
@@ -1283,19 +1458,123 @@ Fully-qualified names for fields are of the form <code><em>fieldName</em></code>
 <p>If you include this property in the configuration, do not set the <code>field.include.list</code> property.</p>
 </div></div></td>
 </tr>
+</tbody>
+</table>
+<table class="tableblock frame-all grid-all stretch">
+<caption class="title">Table 7. Batching and buffering configuration</caption>
+<colgroup>
+<col style="width: 30%;">
+<col style="width: 25%;">
+<col style="width: 45%;">
+</colgroup>
+<thead>
+<tr>
+<th class="tableblock halign-left valign-top">Property</th>
+<th class="tableblock halign-left valign-top">Default</th>
+<th class="tableblock halign-left valign-top">Description</th>
+</tr>
+</thead>
+<tbody>
 <tr>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
 <p><a id="mongodb-sink-property-batch-size"></a><a href="#mongodb-sink-property-batch-size"><code>batch.size</code></a></p>
 </div></div></td>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>2048</p>
+<p>500</p>
 </div></div></td>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>Maximum number of records to write in a single batch.</p>
+<p>Maximum number of records to buffer before writing them to MongoDB in a single bulk write operation.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="mongodb-sink-property-buffer-mode"></a><a href="#mongodb-sink-property-buffer-mode"><code>buffer.mode</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>deduplication</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>Controls how records are buffered before being written to MongoDB.</p>
+</div>
+<div class="dlist">
+<dl>
+<dt class="hdlist1"><code>deduplication</code></dt>
+<dd>
+<p>Records with the same key overwrite previous entries in the buffer (last-write-wins). This is the default and ensures idempotent writes when <a href="#mongodb-sink-property-primary-key-mode"><code>primary.key.mode</code></a> is set to a value other than <code>none</code>.</p>
+</dd>
+<dt class="hdlist1"><code>passthrough</code></dt>
+<dd>
+<p>All records are preserved in the buffer without deduplication. Batches are split at duplicate-key boundaries.<br></p>
+<div class="admonitionblock note">
+<table>
+<tr>
+<td class="icon">
+<i class="fa icon-note" title="Note"></i>
+</td>
+<td class="content">
+<div class="paragraph">
+<p>When using <code>passthrough</code> mode with <code>primary.key.mode=none</code>, every record is written with a unique <code>ObjectId</code>.
+If a batch is retried after a transient failure, already-written records are re-inserted as new documents, resulting in duplicates.
+To avoid this, set <code>primary.key.mode</code> to <code>kafka</code> or <code>record_key</code> so that writes are idempotent.</p>
+</div>
+</td>
+</tr>
+</table>
+</div>
+</dd>
+</dl>
 </div></div></td>
 </tr>
 </tbody>
 </table>
+<div class="sect2">
+<h3 id="mongodb-sink-error-handling"><a class="anchor" href="#mongodb-sink-error-handling"></a>Error handling and dead letter queues</h3>
+<div class="paragraph">
+<p>When the connector fails to write a record to the target MongoDB database for a reason that is not transient, for example, because the record has a malformed payload, by default the failure stops the connector task.</p>
+</div>
+<div class="paragraph">
+<p>The connector can route failing records to the ErrantRecordReporter that the Kafka Connect runtime provides (see <a href="https://cwiki.apache.org/confluence/display/KAFKA/KIP-610%3A+Error+Reporting+in+Sink+Connectors">KIP-610</a>).
+When a batch fails with a non-transient error, the connector retries the records in the batch one at a time to isolate the failing records, routes only those records to the reporter, and continues to process the remaining records.
+Transient failures, such as network errors (<code>MongoSocketException</code>), topology changes (<code>MongoNotPrimaryException</code>, <code>MongoNodeIsRecoveringException</code>), or errors labeled as <code>RetryableError</code> by the MongoDB server, are not routed to the reporter; they are propagated to the Kafka Connect framework for retry.</p>
+</div>
+<div class="paragraph">
+<p>Whether a failing record stops the task or is routed to a dead letter queue is controlled by the standard Kafka Connect error handling options:</p>
+</div>
+<div class="listingblock">
+<div class="title">Example dead letter queue configuration</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-json hljs" data-lang="json">{
+  "errors.tolerance": "all",
+  "errors.deadletterqueue.topic.name": "dlq-topic",
+  "errors.deadletterqueue.context.headers.enable": "true"
+}</code></pre>
+</div>
+</div>
+<div class="paragraph">
+<p>When <code>errors.tolerance</code> is set to <code>none</code> (the default), or when no dead letter queue topic is configured, failing records stop the connector task.</p>
+</div>
+<div class="paragraph">
+<p>Because a dead letter queue topic can never receive records while <code>errors.tolerance</code> is set to <code>none</code>, the connector rejects that combination and fails to start with a message that describes how to correct the configuration.</p>
+</div>
+<div class="admonitionblock note">
+<table>
+<tr>
+<td class="icon">
+<i class="fa icon-note" title="Note"></i>
+</td>
+<td class="content">
+<div class="paragraph">
+<p>MongoDB bulk write operations are non-transactional by default.
+When writing an ordered batch, earlier writes in the batch may have already been committed when a later write fails.
+When <code>primary.key.mode</code> is set to <code>record_key</code>, <code>kafka</code>, <code>record_value</code>, or <code>record_header</code>, the connector uses upsert semantics (<code>ReplaceOneModel</code> with <code>upsert=true</code>), so replaying the same batch after a partial failure produces the same result; the already-committed writes are simply overwritten with the same values.
+When <code>primary.key.mode</code> is set to <code>none</code>, each write generates a new <code>ObjectId</code>, so replaying a batch after a partial failure creates duplicate documents for the already-committed writes.
+See <a href="#mongodb-sink-delivery-semantics">Delivery semantics</a> for details.</p>
+</div>
+</td>
+</tr>
+</table>
+</div>
+</div>
 </div>
 </div>
 <div class="sect1">
@@ -1335,23 +1614,14 @@ The example configures the connector to capture change events from the <code>dbs
 <h2 id="mongodb-sink-key-field-mapping"><a class="anchor" href="#mongodb-sink-key-field-mapping"></a>Key field mapping</h2>
 <div class="sectionbody">
 <div class="paragraph">
-<p>When the connector processes events, it maps data to specific fields in the target MongoDB document.</p>
-</div>
-<div class="ulist">
-<ul>
-<li>
-<p>Keys from Debezium change events, such as Kafka message keys, are mapped to the MongoDB <code>_id</code> field by default.</p>
-</li>
-<li>
-<p>Values are mapped into MongoDB documents.</p>
-</li>
-<li>
-<p>Updates and deletes are resolved based on the key field mapping.</p>
-</li>
-</ul>
+<p>When the connector processes events, it resolves the MongoDB <code>_id</code> field based on the <a href="#mongodb-sink-property-primary-key-mode"><code>primary.key.mode</code></a> configuration.</p>
 </div>
 <div class="paragraph">
-<p>The following example shows an event key in a Kafka topic:</p>
+<p>When <code>primary.key.mode</code> is set to <code>none</code>, the connector generates a unique MongoDB <code>ObjectId</code> for each document.</p>
+</div>
+<div class="paragraph">
+<p>When <code>primary.key.mode</code> is set to <code>record_key</code>, the connector maps the event&#8217;s record key to the <code>_id</code> field.
+For example, the following composite key in a Kafka topic:</p>
 </div>
 <div class="listingblock">
 <div class="content">
@@ -1362,7 +1632,7 @@ The example configures the connector to capture change events from the <code>dbs
 </div>
 </div>
 <div class="paragraph">
-<p>Based on the mapping logic, the preceding key is mapped to the <code>_id</code> field in a MongoDB document, as showin in the following example:</p>
+<p>is mapped to the <code>_id</code> field in a MongoDB document as follows:</p>
 </div>
 <div class="listingblock">
 <div class="content">
@@ -1373,6 +1643,95 @@ The example configures the connector to capture change events from the <code>dbs
     }
 }</code></pre>
 </div>
+</div>
+<div class="paragraph">
+<p>You can restrict which key fields compose the <code>_id</code> by setting the <a href="#mongodb-sink-property-primary-key-fields"><code>primary.key.fields</code></a> property.
+For example, setting <code>primary.key.fields=userId</code> produces:</p>
+</div>
+<div class="listingblock">
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-json hljs" data-lang="json">{
+    "_id": {
+        "userId": 1
+    }
+}</code></pre>
+</div>
+</div>
+<div class="paragraph">
+<p>When <code>primary.key.mode</code> is set to <code>kafka</code>, the <code>_id</code> is derived from the Kafka coordinates of the event:</p>
+</div>
+<div class="listingblock">
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-json hljs" data-lang="json">{
+    "_id": {
+        "__connect_topic": "dbserver1.inventory.customers",
+        "__connect_partition": 0,
+        "__connect_offset": 42
+    }
+}</code></pre>
+</div>
+</div>
+<div class="paragraph">
+<p>Values from the event payload are mapped into the MongoDB document fields.
+Key fields that are part of the <code>_id</code> are excluded from the document body to avoid duplication.</p>
+</div>
+<div class="admonitionblock tip">
+<table>
+<tr>
+<td class="icon">
+<i class="fa icon-tip" title="Tip"></i>
+</td>
+<td class="content">
+<div class="paragraph">
+<p><code>kafka</code> mode is the recommended setting for sinking keyless data such as log streams, audit events, or transaction records.
+Because the <code>_id</code> is derived from the Kafka topic, partition, and offset, writes are idempotent: if a record is re-delivered after a transient error or task restart, it overwrites the existing document rather than creating a duplicate.</p>
+</div>
+</td>
+</tr>
+</table>
+</div>
+</div>
+</div>
+<div class="sect1">
+<h2 id="mongodb-sink-delivery-semantics"><a class="anchor" href="#mongodb-sink-delivery-semantics"></a>Delivery semantics</h2>
+<div class="sectionbody">
+<div class="paragraph">
+<p>Kafka Connect provides at-least-once delivery guarantees: after a transient failure (network error, primary failover) or task restart, records may be re-delivered from the last committed offset.
+Whether re-delivery produces duplicates in the target MongoDB collection depends on the <a href="#mongodb-sink-property-primary-key-mode"><code>primary.key.mode</code></a> setting.</p>
+</div>
+<div class="dlist">
+<dl>
+<dt class="hdlist1">Idempotent (keyed) modes</dt>
+<dd>
+<p>When <code>primary.key.mode</code> is set to <code>record_key</code>, <code>kafka</code>, <code>record_value</code>, or <code>record_header</code>, the connector derives a deterministic <code>_id</code> from the event.
+Because the connector writes documents using <code>ReplaceOneModel</code> with <code>upsert=true</code>, re-delivering the same record overwrites the existing document with the same <code>_id</code>; the write is idempotent, and no duplicates are created.</p>
+</dd>
+<dt class="hdlist1">Non-idempotent (keyless) mode</dt>
+<dd>
+<p>When <code>primary.key.mode</code> is set to <code>none</code>, the connector generates a random MongoDB <code>ObjectId</code> for each write.
+A re-delivered record receives a new <code>ObjectId</code> and is inserted as a new document, resulting in a duplicate.</p>
+<div class="paragraph">
+<p>This applies to any scenario that triggers re-delivery:</p>
+</div>
+<div class="ulist">
+<ul>
+<li>
+<p>A transient MongoDB error (network interruption, primary failover) during a bulk write causes the Kafka Connect framework to restart the task and re-deliver records from the last committed offset.</p>
+</li>
+<li>
+<p>A consumer group rebalance when partitions are reassigned across tasks.</p>
+</li>
+<li>
+<p>An ordered bulk write that partially succeeds: records written before the failure are re-delivered alongside the failed ones.</p>
+<div class="paragraph">
+<p>If your use case requires all records to be preserved without duplicates (for example, sinking log streams, audit events, or financial transactions), set <code>primary.key.mode</code> to <code>kafka</code>.
+The <code>kafka</code> mode derives the <code>_id</code> from the Kafka topic, partition, and offset, providing a stable, unique identifier that makes writes idempotent while preserving every distinct record.</p>
+</div>
+</li>
+</ul>
+</div>
+</dd>
+</dl>
 </div>
 </div>
 </div>
@@ -1396,7 +1755,7 @@ Debezium can emit change events in CloudEvents format, so that the event payload
 <p>This process makes it possible to integrate Debezium with broader event-driven systems while still persisting the resulting events in MongoDB.</p>
 </div>
 <table class="tableblock frame-all grid-all stretch">
-<caption class="title">Table 5. CloudEvents sink options</caption>
+<caption class="title">Table 8. CloudEvents sink options</caption>
 <colgroup>
 <col style="width: 30%;">
 <col style="width: 25%;">
@@ -1433,7 +1792,7 @@ Debezium can emit change events in CloudEvents format, so that the event payload
 
 <div id="toc-rightbar"></div>    <footer class="footer">
         <div class="wrapper">
-            <div class="copyright">Copyright &copy; 2026 Debezium Community (Rev: <span class="truncated"><a href="https://github.com/debezium/debezium/commit/0d65e662af7c0f7bf31fb76f971e3e399fc9af31">0d65e662</a></span>)
+            <div class="copyright">Copyright &copy; 2026 Debezium Community (Rev: <span class="truncated"><a href="https://github.com/debezium/debezium/commit/a7cc9fec28cb455ea9e668aec25379ca54164416">a7cc9fec</a></span>)
             
         </div>
     </footer>
