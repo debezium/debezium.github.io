@@ -899,7 +899,9 @@
 <li><a href="#cockroachdb-data-types">Data type mappings</a>
 <ul class="sectlevel2">
 <li><a href="#cockroachdb-types">CockroachDB types</a></li>
+<li><a href="#cockroachdb-special-date-and-time-values">Special date and time values</a></li>
 <li><a href="#cockroachdb-default-values">Default values</a></li>
+<li><a href="#cockroachdb-computed-and-hidden-columns">Computed and hidden columns</a></li>
 </ul>
 </li>
 <li><a href="#setting-up-cockroachdb">Setting up CockroachDB</a>
@@ -1400,6 +1402,10 @@ When an incoming changefeed event contains fields that do not match the register
 A backfill ensures that no events are lost during the schema transition.
 After a backfill completes, the refreshed columns are immediately available to downstream consumers.</p>
 </div>
+<div class="paragraph">
+<p>If a column of a table changes while an incremental snapshot of that table is running, the snapshot reads the rows that it has not yet emitted again.
+As a result, the events of the snapshot also reflect the updated table structure.</p>
+</div>
 <div class="admonitionblock note">
 <table>
 <tr>
@@ -1423,6 +1429,15 @@ The schema that the connector uses comes from its own JDBC discovery of the tabl
 <p>The CockroachDB connector supports Debezium <a href="../configuration/signalling.html#debezium-signaling-incremental-snapshots" class="xref page">signal-based incremental snapshots</a>.
 An incremental snapshot re-reads existing rows from one or more tables and emits them as <code>op=r</code> (read) events, while the connector continues to capture ongoing changes without interruption.
 In these events, the <code>source.snapshot</code> field is set to <code>incremental</code>, which distinguishes them from the events of an initial scan.</p>
+</div>
+<div class="paragraph">
+<p>The connector reads the rows of an incremental snapshot in the format in which a changefeed emits them.
+As a result, the key and the field values of a snapshot event are the same as in a change event for the same row.</p>
+</div>
+<div class="paragraph">
+<p>An incremental snapshot can read tables whose key contains a column that CockroachDB hides, such as tables without a primary key and <code>REGIONAL BY ROW</code> tables.
+It can also read tables that have a hash-sharded primary key.
+To return a chunk of such a table, CockroachDB reads up to one chunk of rows from each bucket of the primary index.</p>
 </div>
 <div class="paragraph">
 <p>You can use incremental snapshots to perform the following tasks:</p>
@@ -1525,7 +1540,58 @@ This behavior applies to both <code>kafka</code> and <code>sinkless</code> deliv
 <p>The connector rereads all rows from the specified tables and emits them as <code>op=r</code> events.</p>
 </div>
 <div class="paragraph">
+<p>The connector runs the queries of an incremental snapshot in a database session that uses the UTC time zone.
+If the signal includes an <code>additional-conditions</code> filter, CockroachDB evaluates the filter in that session.
+For example, CockroachDB interprets a <code>TIMESTAMPTZ</code> literal that has no UTC offset, such as <code>'2026-06-08 09:00:00'</code>, as a UTC time.</p>
+</div>
+<div class="paragraph">
 <p>For more information about signaling, see <a href="../configuration/signalling.html#sending-signals-to-a-debezium-connector" class="xref page">Sending signals to a Debezium connector</a>.</p>
+</div>
+</div>
+<div class="sect3">
+<h4 id="cockroachdb-incremental-snapshots-and-connector-restarts"><a class="anchor" href="#cockroachdb-incremental-snapshots-and-connector-restarts"></a>Incremental snapshots and connector restarts</h4>
+<div class="paragraph">
+<p>The connector records the progress of a running incremental snapshot in its offsets.
+If the connector restarts while a snapshot is running, the snapshot continues after the last row that the connector emitted before it stopped.
+After the snapshot completes the current table, it reads the remaining tables that the signal specifies.</p>
+</div>
+<div class="paragraph">
+<p>When a snapshot continues after a restart, the following conditions apply:</p>
+</div>
+<div class="ulist">
+<ul>
+<li>
+<p>The connector might emit some rows again that it emitted shortly before the restart.</p>
+</li>
+<li>
+<p>If the primary key of a table changes while the connector is stopped, run the incremental snapshot of that table again.</p>
+</li>
+<li>
+<p>In <code>sinkless</code> delivery mode, CockroachDB delivers the events since the last resolved timestamp again after a restart.
+If the <code>execute-snapshot</code> signal is among these events, the connector does not add the tables that the snapshot still has to read for that signal a second time.
+If that snapshot is complete, the connector runs the snapshot again.</p>
+</li>
+<li>
+<p>In <code>sinkless</code> delivery mode, if the connector restarts before its changefeed sends the first resolved timestamp, the connector starts a new changefeed, which repeats the initial scan if the <code>snapshot.mode</code> specifies one.
+The incremental snapshot continues after the new changefeed sends its first resolved timestamp.</p>
+</li>
+</ul>
+</div>
+<div class="admonitionblock note">
+<table>
+<tr>
+<td class="icon">
+<i class="fa icon-note" title="Note"></i>
+</td>
+<td class="content">
+<div class="paragraph">
+<p>If the <code>id</code> of an <code>execute-snapshot</code> signal matches the <code>id</code> of an earlier signal, the connector does not add the tables that the snapshot still has to read for the earlier signal with the same additional condition and surrogate key.
+The connector adds the other tables of the signal.
+Specify a unique <code>id</code> for each signal.</p>
+</div>
+</td>
+</tr>
+</table>
 </div>
 </div>
 </div>
@@ -1564,6 +1630,29 @@ The connector would stream records to the following two Kafka topics:</p>
 </div>
 <div class="paragraph">
 <p>The connector applies naming conventions that are similar to those used by other Debezium connectors, and it supports the standard topic naming strategies.</p>
+</div>
+<div class="paragraph">
+<p>Kafka accepts only ASCII letters, digits, periods (<code>.</code>), underscores (<code>_</code>), and hyphens (<code>-</code>) in a topic name.
+By default, if the name of a schema or table contains any other character, the connector replaces that character with an underscore in the topic name.
+For example, the connector streams the events for a table named <code>Order Items</code> to the <code>cockroachdb.public.Order_Items</code> topic.</p>
+</div>
+<div class="paragraph">
+<p>In <code>kafka</code> delivery mode, CockroachDB applies the following rules to the names of the intermediate topics:</p>
+</div>
+<div class="ulist">
+<ul>
+<li>
+<p>CockroachDB replaces each character that Kafka does not accept with the string <code>_uNNNN_</code>, where <code>NNNN</code> is the hexadecimal code point of the character.
+For example, the name of the intermediate topic for the <code>Order Items</code> table ends in <code>Order_u0020_Items</code>.</p>
+</li>
+<li>
+<p>CockroachDB shortens a topic name that is longer than 249 characters to 249 characters.</p>
+</li>
+</ul>
+</div>
+<div class="paragraph">
+<p>The connector reads from the topics that CockroachDB writes to.
+If you create the intermediate topics in advance, or if you define access control lists for them, use the names that result from these rules.</p>
 </div>
 </div>
 </div>
@@ -1664,6 +1753,24 @@ It has the structure described by the previous <code>schema</code> field and it 
 <h3 id="cockroachdb-change-events-key"><a class="anchor" href="#cockroachdb-change-events-key"></a>Change event keys</h3>
 <div class="paragraph">
 <p>The change event key for a table contains fields for each column that was present in the table&#8217;s primary key at the time the event was created.</p>
+</div>
+<div class="paragraph">
+<p>For tables in which CockroachDB adds columns to the primary index, the connector applies the following rules:</p>
+</div>
+<div class="ulist">
+<ul>
+<li>
+<p>For a table without a primary key, CockroachDB adds the hidden <code>rowid</code> column to the table and uses it as the primary key.
+The change event key contains the <code>rowid</code> field.</p>
+</li>
+<li>
+<p>For a <code>REGIONAL BY ROW</code> table, the change event key contains the field for the region column, which is <code>crdb_region</code> by default, followed by the fields for the columns of the primary key.</p>
+</li>
+<li>
+<p>For a table that has a hash-sharded primary key, the change event key contains the fields for the columns of the primary key.
+The key does not contain the shard column that CockroachDB computes from these columns.</p>
+</li>
+</ul>
 </div>
 <div class="paragraph">
 <p>For example, consider the following definition for an <code>orders</code> table in the <code>defaultdb</code> database:</p>
@@ -2164,7 +2271,7 @@ The following data type mappings are applied for CockroachDB data:</p>
 </tr>
 <tr>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p><code>INT4</code>, <code>INT</code>, <code>INTEGER</code></p>
+<p><code>INT4</code></p>
 </div></div></td>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
 <p><code>INT32</code></p>
@@ -2173,12 +2280,15 @@ The following data type mappings are applied for CockroachDB data:</p>
 </tr>
 <tr>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p><code>INT8</code>, <code>BIGINT</code>, <code>SERIAL</code></p>
+<p><code>INT8</code>, <code>INT</code>, <code>INTEGER</code>, <code>BIGINT</code>, <code>SERIAL</code></p>
 </div></div></td>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
 <p><code>INT64</code></p>
 </div></div></td>
-<td class="tableblock halign-left valign-top"><div class="content"></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>By default, CockroachDB creates <code>INT</code> and <code>INTEGER</code> columns as <code>INT8</code> columns.
+If the <code>default_int_size</code> session variable is set to <code>4</code> when a table is created, CockroachDB creates them as <code>INT4</code> columns.</p>
+</div></div></td>
 </tr>
 <tr>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
@@ -2315,7 +2425,9 @@ The schema type and representation depend on the setting for the <a href="#cockr
 <p><code>STRING</code> (Json logical type)</p>
 </div></div></td>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>Represented as a JSON string using the Debezium <code>Json</code> logical type.</p>
+<p>Represented as a JSON string using the Debezium <code>Json</code> logical type.
+The field contains the JSON text of the value.
+For example, the field for the JSONB string <code>"pending"</code> contains the text <code>"pending"</code>, including the quotation marks.</p>
 </div></div></td>
 </tr>
 <tr>
@@ -2389,15 +2501,208 @@ Uses the Debezium <code>DoubleVector</code> logical type.</p>
 </table>
 </div>
 <div class="sect2">
+<h3 id="cockroachdb-special-date-and-time-values"><a class="anchor" href="#cockroachdb-special-date-and-time-values"></a>Special date and time values</h3>
+<div class="paragraph">
+<p>CockroachDB accepts date and time values that the Kafka Connect representation of the column cannot express directly, such as <code>infinity</code>.
+The following table describes how the connector represents these values.
+Except for the <code>DATE</code> value <code>infinity</code>, the representation of <code>infinity</code> and <code>-infinity</code> matches the values that the Debezium connector for PostgreSQL emits for columns of the same type and precision.</p>
+</div>
+<table class="tableblock frame-all grid-all stretch">
+<caption class="title">Table 7. Representation of special date and time values</caption>
+<colgroup>
+<col style="width: 25%;">
+<col style="width: 30%;">
+<col style="width: 45%;">
+</colgroup>
+<thead>
+<tr>
+<th class="tableblock halign-left valign-top">CockroachDB data type</th>
+<th class="tableblock halign-left valign-top">Value</th>
+<th class="tableblock halign-left valign-top">Representation in the change event</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>DATE</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>infinity</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>null</code>.
+The connector logs a warning.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>DATE</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>-infinity</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>-2147472691</code></p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>TIMESTAMP</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>infinity</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>9223372036854775807</code></p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>TIMESTAMP</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>-infinity</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>-9223372036854775808</code></p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>TIMESTAMPTZ</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>infinity</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>infinity</code></p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>TIMESTAMPTZ</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>-infinity</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>-infinity</code></p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>TIME</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>24:00:00</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>86400000000</code></p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>TIMETZ</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>24:00:00+00</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>24:00:00Z</code></p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>TIMETZ</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>24:00:00</code> with a UTC offset other than <code>+00</code>, for example <code>24:00:00+05:30</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>00:00:00</code> with the same offset, for example <code>00:00:00+05:30</code></p>
+</div></div></td>
+</tr>
+</tbody>
+</table>
+<div class="paragraph">
+<p>The connector also applies the following rules:</p>
+</div>
+<div class="ulist">
+<ul>
+<li>
+<p>In a <code>TIMESTAMPTZ</code> field, a year before the common era is a negative year.
+For example, the connector represents the value <code>0044-03-15 12:00:00+00 BC</code> as <code>-0043-03-15T12:00:00Z</code>.</p>
+</li>
+<li>
+<p>In a <code>TIMESTAMPTZ</code> field, a year that has more than four digits has a plus sign, for example <code>+10000-01-01T00:00:00Z</code>.</p>
+</li>
+<li>
+<p>The connector cannot represent a <code>TIMESTAMP</code> value after <code>294247-01-10 04:00:54.775806</code> as a 64-bit number of microseconds.
+The connector emits <code>null</code> for such a value and logs a warning.</p>
+</li>
+</ul>
+</div>
+</div>
+<div class="sect2">
 <h3 id="cockroachdb-default-values"><a class="anchor" href="#cockroachdb-default-values"></a>Default values</h3>
 <div class="paragraph">
 <p>When a CockroachDB column specifies a <code>DEFAULT</code> clause, the connector parses the JDBC-reported default expression into the Java type that matches the column&#8217;s Kafka Connect schema, and sets it as the schema default for that field.
 CockroachDB annotates default expressions with a CockroachDB-specific <code>:::TYPE</code> suffix (for example, <code>0:::INT8</code>, <code>'PENDING':::STRING</code>, <code>'[1.0,2.0,3.0]':::VECTOR</code>).
-The connector strips this annotation, unwraps quoted literals, and converts the value to the column&#8217;s Java type.</p>
+The connector strips this annotation, unwraps quoted literals, and converts the value to the column&#8217;s Java type.
+The connector represents the default value of a <code>TIMESTAMPTZ</code> column in UTC.
+The connector represents the default value of a <code>BYTES</code> column in the format that the <a href="#cockroachdb-property-binary-handling-mode"><code>binary.handling.mode</code></a> property specifies.</p>
 </div>
 <div class="paragraph">
 <p>Function-generated defaults such as <code>current_timestamp()</code>, <code>gen_random_uuid()</code>, <code>now()</code>, and <code>unique_rowid()</code> are not evaluated by the connector.
-For these columns, the connector omits the default from the schema so that CockroachDB computes the value at insert time.</p>
+For these columns, the connector omits the default from the schema so that CockroachDB computes the value at insert time.
+The connector also omits the default if it is an expression other than a constant, or if the column is a <code>GEOGRAPHY</code> or <code>GEOMETRY</code> column.</p>
+</div>
+<div class="paragraph">
+<p>The default value in the schema has the same representation as a value of the column in a change event.
+For example, the schema for a <code>DECIMAL(10,2)</code> column that has the default <code>1.5</code> contains the default <code>1.50</code>.</p>
+</div>
+<div class="paragraph">
+<p>The connector also omits the following defaults, because a sink connector that creates a column from the schema cannot apply them:</p>
+</div>
+<div class="ulist">
+<ul>
+<li>
+<p>A <code>FLOAT4</code> or <code>FLOAT8</code> default that is infinite, that is <code>NaN</code>, or that is out of range for the column.</p>
+</li>
+<li>
+<p>A <code>DATE</code> default that is infinite or outside the years 1 to 9999.</p>
+</li>
+<li>
+<p>A <code>TIMESTAMP</code> default that is infinite or after the year 9999.</p>
+</li>
+<li>
+<p>A <code>TIMESTAMPTZ</code> default that is after the year 9999.</p>
+</li>
+</ul>
+</div>
+</div>
+<div class="sect2">
+<h3 id="cockroachdb-computed-and-hidden-columns"><a class="anchor" href="#cockroachdb-computed-and-hidden-columns"></a>Computed and hidden columns</h3>
+<div class="paragraph">
+<p>The connector applies the following rules to columns that CockroachDB computes or hides:</p>
+</div>
+<div class="ulist">
+<ul>
+<li>
+<p>The connector captures a stored computed column in the same way as a regular column.</p>
+</li>
+<li>
+<p>The connector does not capture a virtual computed column, because CockroachDB does not store its value and a changefeed does not emit it.
+Change events do not contain a field for the column.</p>
+</li>
+<li>
+<p>The connector captures a virtual computed column that is part of the primary key, because the key of each changefeed message contains its value.</p>
+</li>
+<li>
+<p>The connector captures a hidden column in the same way as a regular column.
+For example, the change events for a table without a primary key contain the <code>rowid</code> field, and the change events for a <code>REGIONAL BY ROW</code> table contain the <code>crdb_region</code> field.</p>
+</li>
+</ul>
 </div>
 </div>
 </div>
@@ -2417,6 +2722,13 @@ For information about enabling rangefeeds and granting the required privileges, 
 <dd>
 <p>A CockroachDB cluster that supports sink-based changefeeds.
 All changefeed features are available in every CockroachDB edition without an enterprise license.</p>
+<div class="paragraph">
+<p>The cluster must run a release that accepts the <code>OPERATOR(pg_catalog.~~)</code> operator.
+The connector uses the PostgreSQL JDBC driver to read the structure of the tables that it captures, and the driver uses this operator when it looks up a table by name.
+CockroachDB accepts the operator in the following patch releases and in later patch releases of the same version: v24.3.38, v25.2.30, v25.4.22, v26.2.13, v26.3.7, and v26.4.2.
+If the cluster runs a release that does not accept the operator, the connector fails when it reads the structure of a table, which typically occurs when the connector starts.
+For more information, see <a href="#cockroachdb-connector-configuration-and-startup-errors">Configuration and startup errors</a>.</p>
+</div>
 </dd>
 <dt class="hdlist1">Intermediate Kafka cluster</dt>
 <dd>
@@ -3504,7 +3816,7 @@ Information about the properties is organized as follows:</p>
 <p>The following configuration properties are <em>required</em> unless a default value is available.</p>
 </div>
 <table class="tableblock frame-all grid-all stretch">
-<caption class="title">Table 7. Required connector configuration properties</caption>
+<caption class="title">Table 8. Required connector configuration properties</caption>
 <colgroup>
 <col style="width: 30%;">
 <col style="width: 25%;">
@@ -3644,7 +3956,7 @@ It is not used when the delivery mode is <code>sinkless</code>.</p>
 <p>The following properties configure the JDBC connection to the CockroachDB database.</p>
 </div>
 <table id="cockroachdb-connection-configuration-properties" class="tableblock frame-all grid-all stretch">
-<caption class="title">Table 8. Connection configuration properties</caption>
+<caption class="title">Table 9. Connection configuration properties</caption>
 <colgroup>
 <col style="width: 30%;">
 <col style="width: 25%;">
@@ -3789,7 +4101,7 @@ The actual delay is multiplied by the attempt number (linear backoff).</p>
 <p>The following properties configure the CockroachDB changefeed behavior.</p>
 </div>
 <table id="cockroachdb-changefeed-configuration-properties" class="tableblock frame-all grid-all stretch">
-<caption class="title">Table 9. Changefeed configuration properties</caption>
+<caption class="title">Table 10. Changefeed configuration properties</caption>
 <colgroup>
 <col style="width: 30%;">
 <col style="width: 25%;">
@@ -3952,6 +4264,8 @@ The connector validates the value as JSON and applies it only when <code>cockroa
 <p>String that the connector prefixes to intermediate changefeed topic names.
 The connector uses the exact prefix string that you specify, so the resulting topics are named <code><em>prefix__database</em>.<em>schema</em>.<em>table</em></code>.
 Include your own separator if you want one: for example, <code>crdb.</code> yields <code>crdb.mydb.public.orders</code>, and <code>env-prod-</code> yields <code>env-prod-mydb.public.orders</code>.
+CockroachDB changes a name that contains characters that Kafka does not accept in a topic name.
+For more information, see <a href="#cockroachdb-topic-names">Topic names</a>.
 If you do not supply a value for this property, the connector defaults to using the value of <code>topic.prefix</code> followed by a dot.</p>
 </div></div></td>
 </tr>
@@ -3989,7 +4303,8 @@ To add an option that takes no value, such as <code>protect_data_from_gc_on_paus
 The options take effect when the connector creates a changefeed.
 A changefeed that the connector reuses keeps the options that it was created with.
 The connector does not accept a property for an option that is reserved for the connector, such as <code>envelope</code>, <code>cursor</code>, <code>initial_scan</code>, or <code>resolved</code>.
-If you set such a property, the connector fails at startup.
+If you set such a property, Kafka Connect rejects the request when you create the connector or change its configuration.
+An existing connector that has such a property in its configuration fails at startup.
 If a connector property sets the option, the error message names that property.
 The connector also does not accept a property for the <code>split_column_families</code> option.
 For more information, see <a href="#cockroachdb-limitations">Limitations</a>.</p>
@@ -4125,7 +4440,7 @@ When <code>cockroachdb.changefeed.sink.tls.*</code> is set, the consumer&#8217;s
 <p>Set the following properties to configure the connector&#8217;s snapshot and schema behavior.</p>
 </div>
 <table id="cockroachdb-connector-configuration-properties" class="tableblock frame-all grid-all stretch">
-<caption class="title">Table 10. Connector configuration properties</caption>
+<caption class="title">Table 11. Connector configuration properties</caption>
 <colgroup>
 <col style="width: 30%;">
 <col style="width: 25%;">
@@ -4269,7 +4584,7 @@ If you include this property in the configuration, do not also set the <code>sch
 <p>The following <em>advanced</em> configuration properties have defaults that work in most situations and therefore rarely need to be specified in the connector&#8217;s configuration.</p>
 </div>
 <table id="cockroachdb-advanced-configuration-properties" class="tableblock frame-all grid-all stretch">
-<caption class="title">Table 11. Advanced connector configuration properties</caption>
+<caption class="title">Table 12. Advanced connector configuration properties</caption>
 <colgroup>
 <col style="width: 30%;">
 <col style="width: 25%;">
@@ -4410,13 +4725,18 @@ The connector waits for the check to complete for the time that the <a href="#co
 <li>
 <p>CockroachDB rejects the changefeed because an option, a parameter of the sink URI, or the type of the sink does not exist.</p>
 </li>
+<li>
+<p>The CockroachDB cluster runs a release that does not accept the <code>OPERATOR(pg_catalog.~~)</code> operator, which the PostgreSQL JDBC driver uses to look up a table by name.</p>
+</li>
 </ul>
 </div>
 <div class="paragraph">
 <p>In these cases, the error message has details about the problem and possibly a suggested workaround.
 After you correct the configuration or address the CockroachDB problem, restart the connector.
 CockroachDB checks the changefeed privileges as of the time at which a changefeed starts.
-If a changefeed starts at a stored offset, a privilege that was granted after that offset does not count, and the error message from the connector says so.</p>
+If a changefeed starts at a stored offset, a privilege that was granted after that offset does not count, and the error message from the connector says so.
+If CockroachDB does not accept the <code>OPERATOR(pg_catalog.~~)</code> operator, the error message contains the text <code>at or near "~": syntax error</code> and states that you must upgrade CockroachDB.
+For the patch releases that accept the operator, see <a href="#setting-up-cockroachdb">Setting up CockroachDB</a>.</p>
 </div>
 <div class="paragraph">
 <p>The connector decides by the SQLSTATE of a CockroachDB error whether a retry can succeed.
@@ -4514,6 +4834,10 @@ The connector treats the following SQL states as transient, retriable errors:</p
 <p>Retriable transaction conditions, including serialization failures (<code>40001</code>), statement completion unknown conditions (<code>40003</code>), and deadlocks (<code>40P01</code>).</p>
 </li>
 </ul>
+</div>
+<div class="paragraph">
+<p>The retry properties also apply to the queries that the connector runs for an incremental snapshot.
+If the connection that the connector uses for the snapshot is lost while a query runs, the connector opens a new connection and runs the query again.</p>
 </div>
 </div>
 <div class="sect2">
@@ -4699,7 +5023,7 @@ To include the <code>before</code> field in update events, set <code>cockroachdb
 
 <div id="toc-rightbar"></div>    <footer class="footer">
         <div class="wrapper">
-            <div class="copyright">Copyright &copy; 2026 Debezium Community (Rev: <span class="truncated"><a href="https://github.com/debezium/debezium/commit/b327132bd77fe3126a895aa7f2be5c2c6a0b8f19">b327132b</a></span>)
+            <div class="copyright">Copyright &copy; 2026 Debezium Community (Rev: <span class="truncated"><a href="https://github.com/debezium/debezium/commit/0d65e662af7c0f7bf31fb76f971e3e399fc9af31">0d65e662</a></span>)
             
         </div>
     </footer>
