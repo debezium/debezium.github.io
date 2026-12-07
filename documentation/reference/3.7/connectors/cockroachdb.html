@@ -1236,7 +1236,9 @@ A changefeed created with a different <code>topic_prefix</code> or without <code
 If a running changefeed matches the connector&#8217;s topic prefix and tables, but it was created with an envelope other than <code>enriched</code>, the connector cannot consume it.
 The connector then fails to start and returns an error stating that you must recreate that changefeed with <code>envelope='enriched'</code> or else use a different topic prefix.
 In <code>initial_only</code> snapshot mode, the matching changefeed must have been created with <code>initial_scan='only'</code>, because a changefeed that keeps streaming never completes the snapshot.
-Otherwise, the connector fails to start and returns an error that names the changefeed job.</p>
+Otherwise, the connector fails to start and returns an error that names the changefeed job.
+If the matching changefeed was created with the <code>split_column_families</code> option, the connector logs a warning.
+For a table that has more than one column family, CockroachDB writes such a changefeed to one topic for each column family, and the connector receives no events for that table.</p>
 </div>
 <div class="paragraph">
 <p>A changefeed that an earlier version of the connector created might not use the <code>updated</code> option.
@@ -3729,13 +3731,13 @@ The actual delay is multiplied by the attempt number (linear backoff).</p>
 </tr>
 <tr>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p><a id="cockroachdb-property-connection-validation-timeout"></a><a href="#cockroachdb-property-connection-validation-timeout"><code>connection.validation.timeout.seconds</code></a></p>
+<p><a id="cockroachdb-property-connection-validation-timeout-ms"></a><a href="#cockroachdb-property-connection-validation-timeout-ms"><code>connection.validation.timeout.ms</code></a></p>
 </div></div></td>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p><code>5</code></p>
+<p><code>60000</code></p>
 </div></div></td>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>Timeout in seconds for validating that an existing JDBC connection is still usable.</p>
+<p>Specifies the maximum time, in milliseconds, that the connector waits for the connection check to complete when Kafka Connect validates the connector configuration.</p>
 </div></div></td>
 </tr>
 </tbody>
@@ -3928,7 +3930,10 @@ Specify a value that optimizes performance while honoring CockroachDB recommenda
 <p>A comma-separated list of additional CockroachDB changefeed options.
 The connector adds the list to the <code>WITH</code> clause of the <code>CREATE CHANGEFEED</code> statement without changing it.
 Enclose option values in single quotes where CockroachDB requires it, for example, <code>min_checkpoint_frequency = '10s'</code>.
-If the list contains an option that the connector sets itself, such as <code>envelope</code>, <code>cursor</code>, <code>initial_scan</code>, or <code>resolved</code>, the value that the connector sets takes effect.</p>
+If the list contains an option that the connector sets itself, such as <code>envelope</code>, <code>cursor</code>, <code>initial_scan</code>, or <code>resolved</code>, the value that the connector sets takes effect.
+The connector does not pass the <code>split_column_families</code> option on to CockroachDB.
+If the list contains that option, the connector leaves it out and logs a warning.
+For more information, see <a href="#cockroachdb-limitations">Limitations</a>.</p>
 </div></div></td>
 </tr>
 <tr>
@@ -4301,6 +4306,13 @@ As a result, Debezium, like Kafka, provides <em>at least once</em> delivery of c
 <div class="sect2">
 <h3 id="cockroachdb-connector-configuration-and-startup-errors"><a class="anchor" href="#cockroachdb-connector-configuration-and-startup-errors"></a>Configuration and startup errors</h3>
 <div class="paragraph">
+<p>When you create a connector or change its configuration, Kafka Connect asks the connector to validate the configuration before it applies it.
+The connector checks the values of its properties, and then it connects to CockroachDB.
+If a property value is not valid, or if the connector cannot connect to CockroachDB by using the specified connection parameters, Kafka Connect rejects the request and returns the reason.
+For this check, the connector makes one attempt to connect, regardless of the value of the <a href="#cockroachdb-property-connection-max-retries"><code>connection.max.retries</code></a> property.
+The connector waits for the check to complete for the time that the <a href="#cockroachdb-property-connection-validation-timeout-ms"><code>connection.validation.timeout.ms</code></a> property specifies.</p>
+</div>
+<div class="paragraph">
 <p>In the following situations, the connector fails when trying to start, reports an error or exception in the log, and then stops running:</p>
 </div>
 <div class="ulist">
@@ -4344,6 +4356,10 @@ The connector recognizes the following errors by their text, and stops:</p>
 </li>
 <li>
 <p>A sink type that does not exist.</p>
+</li>
+<li>
+<p>A captured table that has more than one column family, or that gets its second column family while the connector runs.
+The error message says that the connector cannot capture such a table.</p>
 </li>
 <li>
 <p>For a sinkless changefeed, a stored offset that is older than the garbage collection threshold, unless <code>snapshot.mode</code> is <code>when_needed</code>.
@@ -4578,6 +4594,16 @@ Configure the connector to use the default <code>kafka</code> mode if you want C
 Or configure the <code>sinkless</code> mode if you want the database to stream change events directly to Debezium over the connector&#8217;s SQL connection.
 Support for webhook, Pub/Sub, and cloud storage sinks is planned (see <a href="https://github.com/debezium/dbz/issues/1632">debezium/dbz#1632</a>).</p>
 </dd>
+<dt class="hdlist1">Tables with more than one column family</dt>
+<dd>
+<p>The connector cannot capture a table that has more than one column family.
+CockroachDB creates a changefeed for such a table only if the changefeed uses the <code>split_column_families</code> option.
+With that option, CockroachDB emits one event for each column family, and each event contains only the columns of that family.
+The connector requires events that contain the complete row.
+As a result, the connector does not pass the <code>split_column_families</code> option on to CockroachDB.
+For a table that has one column family, the option has no effect.
+If a captured table has more than one column family, or gets its second column family while the connector runs, the connector fails with an error that says that it cannot capture such a table.</p>
+</dd>
 <dt class="hdlist1">Before state in updates</dt>
 <dd>
 <p>By default, CockroachDB changefeeds do not include the previous row state.
@@ -4595,7 +4621,7 @@ To include the <code>before</code> field in update events, set <code>cockroachdb
 
 <div id="toc-rightbar"></div>    <footer class="footer">
         <div class="wrapper">
-            <div class="copyright">Copyright &copy; 2026 Debezium Community (Rev: <span class="truncated"><a href="https://github.com/debezium/debezium/commit/1c76d6c4c194f0c3ccf6a4746cd8bc8518018cd6">1c76d6c4</a></span>)
+            <div class="copyright">Copyright &copy; 2026 Debezium Community (Rev: <span class="truncated"><a href="https://github.com/debezium/debezium/commit/e69641668fab956133360bd6d405e8a493dc4c16">e6964166</a></span>)
             
         </div>
     </footer>
