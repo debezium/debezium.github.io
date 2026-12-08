@@ -1,0 +1,584 @@
+---
+layout: post
+title: "A smaller and safer transaction buffer for the Oracle connector has arrived!"
+date: 2026-12-09
+tags: [ oracle, logminer, performance ]
+author: ccranfor
+---
+
+:imagesdir: /assets/images/2026-12-09-oracle-transaction-buffer
+
+If you run the Debezium Oracle connector with LogMiner, you have probably sized a JVM heap around its transaction buffer at some point.
+The buffer is where every change waits until its transaction commits, so it largely decides how much memory the connector needs.
+It is also where the connector works out which changes were really committed.
+
+We rebuilt that buffer for Debezium 3.8.
+It now needs about half the memory for each buffered change, and about a quarter with compression turned on, which is the default.
+Along the way we fixed a handful of situations where the connector could emit a change that was rolled back, emit a change twice, or miss one.
+
+Most of you won't have to touch your configuration.
+This post covers why we did this, what you get out of it, and the few things you might notice after upgrading.
+
++++<!-- more -->+++
+
+== Why the connector has a buffer
+
+Oracle writes changes to its redo logs in the order they happen.
+That means changes from different transactions are mixed together, and it also means the logs contain changes that get rolled back later.
+When the connector reads a change, it has no way of knowing yet whether that change will ever be committed.
+
+So it waits.
+Each change goes into a buffer until the connector sees how its transaction ends.
+On a commit, the transaction's changes are sent to Kafka, and on a rollback they are thrown away.
+
+[source,mermaid]
+----
+graph LR
+    subgraph REDO["Redo log, in the order Oracle wrote it"]
+        direction LR
+        A1["T1: insert"] --> B1["T2: update"] --> A2["T1: update"] --> B2["T2: rollback"] --> A3["T1: commit"]
+    end
+    A3 --> BUF["Transaction buffer"]
+    BUF -->|"T1 committed: emit 2 changes"| K["Kafka"]
+    BUF -->|"T2 rolled back: discard"| X["Dropped"]
+----
+
+With small transactions, nobody notices the buffer.
+A nightly batch job that changes twenty million rows in one transaction is a different story, and so are a few hundred sessions that keep their transactions open for hours.
+Everything those transactions change sits in the buffer until they end.
+
+== Why we changed it
+
+The first reason is memory, and it is the one we hear about most.
+The old buffer kept every change as a group of Java objects, with one object for the event and one more for each column value.
+For an ordinary row, that added up to close to a kilobyte of heap.
+If you had large transactions, you either gave the connector a very large heap or moved to the Ehcache or Infinispan buffer types, which keep the data off the heap but are more work to set up and run.
+
+The second reason is harder to see from the outside.
+The connector used to do most of its work the moment it read a row from LogMiner, which is exactly when it knows the least, because the rest of the transaction hasn't arrived yet.
+A number of bugs that we had been chasing for a long time came down to decisions being made too early:
+
+* a `ROLLBACK TO SAVEPOINT` that didn't remove every change it should have,
+* a statement that Oracle quietly ran a second time, and that the connector then emitted twice,
+* a log switch in the middle of a read, after which rows could be skipped.
+
+None of these are common.
+But when one of them happens, what is in your topics no longer matches what is in the database, and we would rather that never happened.
+
+There was a third reason, and it is one we felt more than you did.
+The memory, Ehcache and Infinispan buffers had grown into three separate implementations, each with its own way of storing transactions and events and its own set of caches to configure.
+A fix made in one of them didn't always reach the other two, and each extra cache was one more thing for you to size and one more thing that could fill up.
+All three now share the same storage model and only differ in where the full chunks are kept, which leaves a single `events` cache to configure where there used to be several.
+
+And finally, we had a list of things we wanted to do with the Oracle connector that the old buffer made hard.
+We'll come back to those at the end of this post.
+
+== What changed
+
+=== Changes are stored as read and processed at commit
+
+The connector now stores each row the way LogMiner returned it and does the real work when the transaction commits.
+By then, it has the whole transaction in front of it.
+
+[source,mermaid]
+----
+graph TB
+    subgraph Before
+        direction LR
+        R1["Read row"] --> P1["Parse SQL and<br/>resolve rollbacks"] --> S1["Store objects"] --> C1["Commit: emit"]
+    end
+    subgraph Now
+        direction LR
+        R2["Read row"] --> S2["Store compactly"] --> C2["Commit: resolve rollbacks,<br/>parse SQL, emit"]
+    end
+    Before ~~~ Now
+----
+
+A few good things follow from that.
+The connector no longer spends time on changes it will never emit, so a transaction that rolls back is dropped without its SQL being parsed at all.
+Partial rollbacks are worked out with the full transaction known, and that is what made the fixes further down possible.
+And a schema change inside a transaction is applied in its place among the other changes, so the rows that come after it are read with the new table structure.
+
+=== Each change takes far less memory
+
+Once a stored row doesn't have to be a set of objects any more, it can be packed much more tightly.
+The connector keeps a few small fields for each change in plain arrays.
+The SQL text, which is most of the data, is written into shared 64 KB chunks, and a chunk is compressed with LZ4 as soon as it is full, unless you turn that off.
+
+image::heap-per-event.svg["Bar chart of heap used per buffered event: 946 bytes before, 474 bytes after with compression off, 254 bytes after with LZ4",width=780]
+
+Bytes per change are hard to relate to, so the next table scales the same measurement up to a few buffer sizes.
+
+[cols="2,1,1,1",options="header"]
+|===
+|Changes held in the buffer |Before |After, compression off |After, LZ4 (default)
+
+|1 million
+|0.9 GB
+|0.5 GB
+|0.3 GB
+
+|5 million
+|4.7 GB
+|2.4 GB
+|1.3 GB
+
+|20 million
+|18.9 GB
+|9.5 GB
+|5.1 GB
+|===
+
+[NOTE]
+====
+We measured this with rows of ten columns and about 350 characters of redo SQL each.
+Your rows will be wider or narrower, and real data should compress better than the random values we used.
+The ratio between the columns is what should carry over to your tables, more than the absolute numbers.
+====
+
+All four buffer types use the packed layout, so this applies whether you run with `memory`, `ehcache`, `infinispan_embedded` or `infinispan_remote`.
+
+=== Throughput stays the same
+
+Packing and compressing rows is extra work, and we wanted to know what it costs before making it the default.
+So we recorded three workloads on a local Oracle 19c database and streamed each of them through the connector, end to end, with the old and the new code.
+
+[cols="2,1,1,1",options="header"]
+|===
+|Workload |Before |After, compression off |After, LZ4 (default)
+
+|3 million changes in 1,000 transactions
+|39.4 s
+|39.7 s
+|42.1 s
+
+|The same, with 10% of the changes rolled back to savepoints
+|43.4 s
+|42.4 s
+|45.3 s
+
+|1.2 million changes in 4 large concurrent transactions
+|16.9 s
+|17.2 s
+|17.9 s
+|===
+
+Without compression, the numbers are within the 1 to 3 percent that two runs of the same build differ by anyway.
+LZ4 added 4 to 7 percent.
+
+Keep in mind that this setup is about as unfavourable to the connector as it gets.
+The database runs on the same machine, so there is no network in the way and the connector's own CPU time is the only thing that limits it.
+With a database across a network, we'd expect the gap to shrink.
+
+A smaller buffer also means less work for the garbage collector, which shows up clearly in the same runs.
+
+image::gc-time.svg["Bar chart of garbage collection time while streaming: 224 milliseconds before, 84 milliseconds after with compression off, 61 milliseconds after with LZ4",width=780]
+
+=== Rollbacks to a savepoint are handled correctly for multi-row inserts
+
+Take a transaction like this one:
+
+[source,sql]
+----
+INSERT INTO orders (id, status) VALUES (1, 'kept');
+SAVEPOINT before_import;
+INSERT INTO orders (id, status)
+  SELECT id, 'imported' FROM staging_orders;   -- 30 rows
+ROLLBACK TO SAVEPOINT before_import;
+COMMIT;
+----
+
+Only the first row is committed.
+The connector, however, could emit 29 of the 30 rolled-back rows as inserts.
+Oracle records a multi-row insert as a single unit and undoes its rows in a different order than the connector expected, so only the last row of the statement was matched and removed.
+
+We found this one ourselves, while running the throughput tests shown above.
+One of the runs reported far more inserts than it should have: 289,939 of the 300,000 rows that the workload had rolled back.
+JDBC batch inserts, `INSERT ... SELECT`, PL/SQL `FORALL` and `INSERT ALL` are all affected, and with the fix none of those rows are emitted any more.
+Multi-row `UPDATE` and `DELETE` statements were never affected, because Oracle records those one row at a time.
+
+This isn't new in 3.8, either.
+After we filed the issue, a community member reproduced it on 3.6.3 against Oracle 23ai, so it isn't limited to recent versions or to one Oracle release.
+The details are in https://github.com/debezium/dbz/issues/3226[dbz#3226].
+
+=== A log switch during a read no longer loses or repeats changes
+
+The connector first asks Oracle which redo logs it should read, and then reads them.
+On a busy database, Oracle can switch to a new log or reuse one of those files in between, and it then fails the read part-way with an error such as `ORA-00310`, `ORA-00308` or `ORA-01368`.
+
+The connector used to handle this badly.
+In one case it took the error as the end of the data and carried on, which could skip rows, and in the others it restarted or stopped.
+
+The user who reported the first case had loaded 9.4 million rows into a table and then compared the table with the topic, key by key.
+Exactly 107 rows were missing, all next to each other, and there were no duplicates.
+The connector had kept running through it and logged a single warning.
+That is what makes this kind of problem so unpleasant: you only find it if you go looking.
+
+You are most likely to run into this when the online redo logs are small for the amount of change the database produces, so that Oracle comes back around to the same log file within minutes.
+In the reports we received, one database had six 100 MB log groups per thread and, under load, switched logs about once a minute and at times every 9 seconds.
+Another had four groups per thread and reused a log group less than five minutes after switching away from it.
+Both were RAC databases.
+
+It now throws away whatever that read had added to the buffer, asks for the logs again, and reads the same range a second time.
+
+[source,mermaid]
+----
+graph LR
+    A["Collect redo logs"] --> B["Read changes"]
+    B -->|"Read completes"| C["Continue"]
+    B -->|"A log changed<br/>during the read"| D["Discard what this<br/>read buffered"]
+    D --> A
+    D -.->|"Fails 5 times in a row"| E["Raise the error"]
+----
+
+That way no change ends up in the buffer twice, and none is skipped.
+
+If the same read fails five times in a row, the connector gives up on it and raises the error.
+What happens next depends on the error.
+After `ORA-00310` or `ORA-01368`, the connector restarts as `errors.max.retries` allows.
+After `ORA-00308` it stops, because that error can also mean that an archive log really is gone, and retrying won't bring it back.
+
+Both LogMiner adapters, `logminer` and `logminer_unbuffered`, behave this way.
+If you can't upgrade yet, adding online redo log groups or making them larger gives Oracle more room before it reuses a file, and makes the error much less likely.
+The issues behind it are https://github.com/debezium/dbz/issues/2504[dbz#2504], https://github.com/debezium/dbz/issues/3177[dbz#3177] and https://github.com/debezium/dbz/issues/2813[dbz#2813].
+
+=== Statements that Oracle runs twice are emitted once
+
+This one took us the longest to track down, because for a long time all we had was a test that failed once in a great many CI runs.
+
+When a statement writes a large `CLOB`, `BLOB` or `XMLTYPE` value, Oracle sometimes gives up on the statement part-way, undoes what it did, and runs it again from the start.
+Your application never sees any of this, but both attempts are in the redo log.
+
+The connector could emit both of them, or emit the abandoned attempt with values that were never committed.
+It now recognizes the abandoned attempt and leaves it out.
+
+There is one case where it deliberately doesn't.
+If the connector finds an abandoned attempt but can't find the second run of the same statement after it, it keeps the attempt and logs a warning that says the statement "was rolled back by Oracle ... and is not followed by its re-execution".
+We would rather keep a change we aren't sure about than drop one that might be real.
+If you ever see that warning, please let us know.
+
+There is a cost to all this.
+To tell the two attempts apart, the connector has to read one more kind of row from LogMiner, called `INTERNAL`.
+These rows are small and the connector doesn't ask for their SQL text, but there are more rows to read than before.
+
+How much more depends almost entirely on whether your transactions write LOB data, because that is where Oracle produces nearly all of these rows.
+We measured it with a workload that writes a 2,000 byte `CLOB` in every change, and with one that has no LOB columns at all.
+
+[cols="3,2,2",options="header"]
+|===
+|Workload |Time to catch up |Data returned by LogMiner
+
+|Every change writes a LOB, `lob.enabled=false`
+|about 18% longer
+|about 37% more
+
+|Every change writes a LOB, `lob.enabled=true`
+|about 6% longer
+|about 10% more
+
+|No LOB columns
+|no measurable difference
+|no measurable difference
+|===
+
+So if your tables have no LOB columns, you shouldn't notice.
+If they do, the first row of the table is close to the worst case, since few real workloads write a LOB in every single change.
+The background is in https://github.com/debezium/dbz/issues/2634[dbz#2634].
+
+=== Transactions that started before the current read are matched reliably
+
+When a transaction began before the current LogMiner session, Oracle can report it with a shortened transaction identifier.
+The connector had three different rules for finding the transaction such a row belongs to, depending on what kind of row it was, and one of them could leave a committed transaction sitting in the buffer without ever emitting it.
+
+There is now a single rule, and it is applied to every row before anything else is done with it.
+
+We should be upfront that we found this one by reading the code while doing the rest of this work, and not from a report or a failing database.
+Some of the cases can only occur with `log.mining.buffer.deferred.transaction.start` set to `true`.
+See https://github.com/debezium/dbz/issues/3236[dbz#3236] for more.
+
+== What you might notice when you upgrade
+
+For most deployments, the only visible difference should be that the connector uses less memory.
+There are a few other things that some of you will run into, and the table below lists them along with who is affected and what, if anything, to do about it.
+
+[cols="3,2,4",options="header"]
+|===
+|What changes |Who is affected |What to do
+
+|Less heap is used per buffered change.
+|Everyone using `logminer`
+|Nothing.
+You may be able to lower the heap after watching it for a while.
+
+|With Ehcache or Infinispan, about 67 bytes per buffered change stay on the heap, compared with about 56 bytes before.
+The most recent chunk of each open transaction, up to 64 KB, stays on the heap too.
+|Ehcache and Infinispan users
+|Review the heap size before you upgrade.
+The open chunks only matter with an unusually large number of open transactions, see <<many-open-transactions>>.
+
+|Each entry of the `events` cache is now a chunk of many changes, not a single change.
+|Ehcache and Infinispan users who size a cache by number of entries
+|Review the entry limits.
+A limit sized for single changes is now far larger than needed.
+
+|A buffer that an earlier version persisted to disk is cleared when the connector starts.
+The connector reads the open transactions again from its offsets.
+|Ehcache and Infinispan users with a persistent store
+|Nothing.
+The first start after the upgrade can take longer if long transactions were open.
+
+|Some cache options are ignored and log a warning.
+|Ehcache and Infinispan users
+|Remove them when convenient.
+See <<ignored-options>>.
+
+|More rows are read from LogMiner, because `INTERNAL` rows are always included.
+Nearly all of them come from transactions that write LOB data.
+|Mainly users of `logminer` whose tables have LOB columns
+|Nothing.
+See <<internal-rows>> if you measure a difference.
+
+|`log.mining.include.internal.events` is ignored and logs a warning.
+|Users who set it
+|Remove it.
+
+|`ORA-01368` restarts the connector instead of stopping it.
+|Everyone using LogMiner
+|Nothing.
+
+|A new warning and metric, `AmbiguousTransactionIdCount`, report a transaction whose end the connector missed.
+|Everyone using `logminer`
+|Report it to us if it ever appears.
+See <<no-sequence-warning>>.
+|===
+
+[IMPORTANT]
+====
+The change events themselves look exactly as they did before.
+Nothing that consumes your topics needs to be updated.
+====
+
+== New configuration options
+
+There are three new options, and you don't need to set any of them.
+The defaults are what we'd recommend for nearly everyone.
+
+[cols="3,1,4",options="header"]
+|===
+|Option |Default |Purpose
+
+|`log.mining.buffer.compression`
+|`lz4`
+|How a full chunk is compressed.
+Set it to `none` to trade memory for a little CPU time.
+
+|`log.mining.buffer.chunk.size`
+|`65536`
+|The size of a chunk in bytes.
+You should rarely need to change it.
+See <<many-open-transactions>>.
+
+|`log.mining.buffer.growth.max`
+|`65536`
+|How fast the per-change arrays of a very large transaction grow.
+You should rarely need to change it.
+The minimum is `1024`.
+|===
+
+If you have plenty of memory and want every bit of throughput, you can turn compression off like this:
+
+[source,json]
+----
+{
+  "connector.class": "io.debezium.connector.oracle.OracleConnector",
+  "log.mining.buffer.type": "memory",
+  "log.mining.buffer.compression": "none"
+}
+----
+
+== Questions you might have
+
+=== Do I have to change my configuration?
+
+No.
+Your existing configuration keeps working as it is.
+If it contains an option that isn't used any more, the connector logs a warning when it starts and carries on.
+
+=== Will my connector be slower?
+
+It shouldn't be, at least not noticeably.
+In our tests, throughput without compression was the same as before, and LZ4 cost 4 to 7 percent in a setup where the connector's CPU was the only limit.
+If you'd rather have that time back and can spare the memory, set `log.mining.buffer.compression` to `none`.
+You still end up with about half the memory use you had before.
+
+[[many-open-transactions]]
+=== I have thousands of open transactions at the same time. Is there anything to watch?
+
+For almost everyone, no.
+Each open transaction keeps its most recent chunk on the heap, uncompressed, and a chunk can grow to 64 KB.
+It starts out small and only grows as the transaction adds changes, so short transactions cost very little.
+
+Where this could add up is at the extreme end.
+If 10,000 transactions were open at the same moment and each had a full chunk, together they would hold about 640 MB.
+Having that many transactions in progress at once is rare, and most deployments never come anywhere near it.
+
+[NOTE]
+====
+You should rarely need to change `log.mining.buffer.chunk.size`.
+The default suits the large majority of workloads.
+====
+
+If your workload really does keep that many large transactions open, lowering the chunk size brings that number down:
+
+[source,json]
+----
+{
+  "log.mining.buffer.chunk.size": "16384"
+}
+----
+
+[[ignored-options]]
+=== I see warnings about cache options at startup. What should I do?
+
+The connector now keeps transactions, and the list of recently processed ones, on the heap for every buffer type, and it stores schema changes together with their transaction.
+The caches that used to hold all of that are gone, which leaves these options with nothing to configure:
+
+* `log.mining.buffer.ehcache.transactions.config`
+* `log.mining.buffer.ehcache.processedtransactions.config`
+* `log.mining.buffer.ehcache.schemachanges.config`
+* `log.mining.buffer.infinispan.cache.transactions`
+* `log.mining.buffer.infinispan.cache.processed_transactions`
+* `log.mining.buffer.infinispan.cache.schema_changes`
+
+You can simply remove them.
+The `events` cache and the global configuration are the only ones still in use.
+
+=== The connector failed with a message that a payload chunk is no longer in the buffer. What happened?
+
+Your Ehcache or Infinispan cache dropped an entry that the connector still needed.
+That happens when the cache is set up to evict or expire entries, or when it is simply too small.
+A single entry now holds many changes, so the connector stops rather than carry on with a transaction that has lost part of its data.
+
+Check that the `events` cache has no expiration configured and that it has room for your largest transactions.
+
+[[was-i-affected]]
+=== How can I tell whether one of these bugs affected me?
+
+Mostly from the connector's logs, if you still have them.
+Each of the problems left a trace that you can search for.
+
+[cols="2,4",options="header"]
+|===
+|Problem |What to look for in the logs of an older version
+
+|Rows of a multi-row insert emitted after a rollback to a savepoint
+|A warning for each row, starting with `Cannot apply the undo change in transaction` and ending with `has a different ROW_ID '...'. Manual investigation is required.`
+
+|Rows skipped after a log switch
+|A single warning, `Restarting mining session after a log became unavailable.`, with no error and the connector still running.
+
+|A restart or stop caused by a log switch
+|A task failure with `ORA-00310`, usually followed by `ORA-00334` and the name of an online log group, or with `ORA-01368`.
+
+|A large object statement emitted twice
+|Nothing reliable in the logs.
+You would see it in the data, as the same change appearing twice or a LOB value that was never committed.
+|===
+
+If you find one of these, the upgrade stops it from happening again, but it doesn't repair what was already written to your topics.
+
+For rows that are missing, an incremental snapshot of the affected tables will send them again.
+For rows that should never have been emitted, there is nothing the connector can take back, so you will need to compare the target with the source table and remove them there.
+If you aren't sure how far the problem went, comparing keys between the source table and the topic, as the user in the log switch report did, is the most reliable way to find out.
+
+[[internal-rows]]
+=== The connector reads more rows from LogMiner than before. Can I turn that off?
+
+Those extra rows are the `INTERNAL` rows we mentioned earlier.
+They are how the connector recognizes a statement that Oracle ran twice, and how it resolves a savepoint rollback of a large object value.
+Oracle writes nearly all of them for transactions that change LOB data, so a database without LOB columns produces very few, and the measurements in the section on statements that Oracle runs twice show what they cost otherwise.
+We recommend leaving them on, because without them duplicate or uncommitted values can be emitted again.
+
+If you need to compare against the previous behavior, there is an internal option, `internal.log.mining.include.internal.events`, that you can set to `false`.
+The connector then reads the same rows as before, and you lose the protections described above.
+We consider this a diagnostic setting and don't recommend using it in production.
+
+[[no-sequence-warning]]
+=== What does the warning about a transaction that "has no sequence" mean?
+
+It means the connector found more than one transaction in the buffer that could own a row with a shortened transaction identifier.
+That isn't supposed to happen.
+The only way it can is if the connector never saw the commit or rollback of the older transaction.
+
+The connector assigns the row to the most recent of them, since that is the only one that can still be running.
+It also logs the warning and counts it in a new streaming metric, `AmbiguousTransactionIdCount`.
+
+We'd ask you not to ignore this warning.
+**If you see it, even once, please report it to us as soon as you can.**
+We want to find out why the end of a transaction was missed, and fix it.
+
+What helps us most is a dump of all the changes in the redo and archive logs for the time window the connector was reading when the warning appeared.
+Alongside that, please include:
+
+* the warning itself, which names the transactions involved,
+* the connector log from around that time,
+* the connector configuration, with credentials removed.
+
+If you can, hold on to the archive logs for that window until we've had a look, in case we need something else from them.
+
+=== Does this affect the `logminer_unbuffered` adapter, XStream or OpenLogReplicator?
+
+The buffer changes only apply to the `logminer` adapter.
+The `logminer_unbuffered` adapter doesn't have a buffer, but it does get the new handling of log switches.
+XStream and OpenLogReplicator aren't affected at all.
+
+=== Can I use the buffer from before the upgrade?
+
+No, but you won't miss it.
+The connector doesn't rely on a buffer left over from an earlier run.
+Every time it starts, it clears whatever the previous run left behind and reads the open transactions again from the position stored in its offsets.
+
+== What this makes possible
+
+Part of the reason for doing all this now is what we want to build next.
+None of the following is in 3.8, and we aren't promising dates, but each of these was hard or impossible with the old buffer and is within reach with the new one.
+
+`CREATE TABLE ... AS SELECT`::
+The connector has never handled this statement well, because the statement doesn't say what the columns of the new table are (https://github.com/debezium/dbz/issues/801[dbz#801]).
+Now that a schema change is applied when its transaction commits, the connector can look at everything else that transaction did to Oracle's data dictionary, and the column definitions are in there.
+
+Letting very large transactions spill to disk::
+This has been asked for many times by users of the `memory` buffer (https://github.com/debezium/dbz/issues/1099[dbz#1099]).
+Full chunks already go to a store that can be the heap, Ehcache or Infinispan.
+Sending the chunks of an unusually large transaction to a file instead is a much smaller step than it used to be.
+
+Reading less of the log twice::
+To be safe, the connector by default reads every open transaction again from its start on each pass.
+The buffer can now drop just the most recent changes of a transaction, which is what we need to resume after the last change we have and only rewind what really has to be read again (https://github.com/debezium/dbz/issues/3040[dbz#3040]).
+
+Doing more work in parallel::
+Because rows are stored as they were read and only parsed at commit, turning a committed transaction into change events is a self-contained piece of work.
+It no longer has to happen on the same thread that reads from LogMiner.
+Changes still have to reach Kafka in the order they were committed, so this would speed up the parsing and not the sending, but for transactions with millions of rows that is where the time goes.
+
+Better column handling for the hybrid mining strategy::
+A fix for tables whose column order differs from the way Oracle stores the row, which affects the `hybrid` strategy, is already in the works and builds directly on this one (https://github.com/debezium/dbz/issues/1283[dbz#1283], https://github.com/debezium/dbz/issues/1348[dbz#1348]).
+
+If one of these matters to you more than the others, tell us.
+It helps us decide what to pick up first.
+
+== Summary
+
+To sum up, the Oracle connector's transaction buffer in 3.8:
+
+* needs about half the memory per buffered change, and about a quarter with LZ4, which is on by default,
+* runs as fast as before without compression, and a few percent slower with it,
+* no longer emits the rows of a multi-row insert that was rolled back to a savepoint,
+* reads a range again when a redo log changes underneath it, so nothing is lost or repeated,
+* emits a large object statement once, even if Oracle ran it twice.
+
+All of this ships in Debezium 3.8.0.Beta1.
+It is a big change to a central part of the connector, and the more real workloads it sees before the final release, the better.
+If you can run the Beta in a test environment, we'd love to hear how it goes, whether that is memory use, throughput, or something that surprised you.
+
+You can find us on the https://debezium.zulipchat.com/#narrow/channel/348250-community-oracle[Oracle channel on Zulip], or open an issue in the https://github.com/debezium/dbz/issues[issue tracker].
