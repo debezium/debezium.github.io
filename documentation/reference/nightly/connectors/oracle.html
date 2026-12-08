@@ -4132,7 +4132,7 @@ The contents of these configuration properties depend on whether the connector i
 <div class="content">
 <pre class="highlightjs highlight"><code class="language-xml hljs" data-lang="xml">&lt;local-cache name="transactions"&gt;
   &lt;persistence passivation="false"&gt;
-    &lt;file-store read-only="false" preload="true" shared="false"&gt;
+    &lt;file-store read-only="false" preload="false" shared="false"&gt;
       &lt;data path="./data"/&gt;
       &lt;index path="./index"/&gt;
     &lt;/file-store&gt;
@@ -4142,7 +4142,10 @@ The contents of these configuration properties depend on whether the connector i
 </div>
 <div class="paragraph">
 <p>Looking at the configuration in-depth, the cache is configured to be persistent.
-All caches should be configured this way to avoid loss of transaction events across connector restarts if a transaction is in-progress.
+The connector does not reuse the buffer across restarts.
+When it starts, it clears whatever a previous run left in the caches, and mines the in-progress transactions again from its offsets.
+Which rows the buffer stores depends on the connector configuration, for example the table include list, so a buffer written by a previous run cannot be safely reused.
+For this reason, the connector turns off <code>preload</code> for the embedded caches, since preloading would only read entries that are about to be removed.
 Additionally, the location where the cache is kept is defined by the <code>path</code> attribute and this should be a shared location accessible all possible runtime environments.</p>
 </div>
 <div class="admonitionblock important">
@@ -4154,7 +4157,7 @@ Additionally, the location where the cache is kept is defined by the <code>path<
 <td class="content">
 <div class="paragraph">
 <p>The Debezium Infinispan buffer implementation requires that you configure a set of distinct cache configurations, each identified by a Debezium-defined cache name.
-You must configure caches for the following identifiers: <code>transactions</code>, <code>events</code>, <code>processed-transactions</code>, and <code>schema-changes</code>.</p>
+You must configure caches for the following identifiers: <code>transactions</code>, <code>events</code>, and <code>processed-transactions</code>.</p>
 </div>
 <div class="paragraph">
 <p>Each cache name is a hardcoded identifier that you specify in the XML of a Debezium Oracle connector configuration property in the <code>log.mining.buffer.infinispan.cache</code> namespace.
@@ -4199,8 +4202,7 @@ Aside from the cache name, depending on your performance requirements, you can e
 </div>
 </div>
 <div class="paragraph">
-<p>Just like the embedded local-cache configuration from the previous example, this configuration is also defined to be persistent.
-All caches should be configured this way to avoid loss of transaction events across connector restarts if a transaction is in-progress.</p>
+<p>Just like the embedded local-cache configuration from the previous example, this configuration is also defined to be persistent.</p>
 </div>
 <div class="paragraph">
 <p>However, there are a few differences with noting.
@@ -4216,12 +4218,12 @@ And lastly, no <code>path</code> attribute is necessary on the file store defini
 </td>
 <td class="content">
 <div class="paragraph">
-<p>The Infinispan buffer type is considered incubating; the cache formats may change between versions and may require a re-snapshot.
-The migration notes will indicate whether this is needed.</p>
+<p>The Infinispan buffer type is considered incubating; the cache formats may change between versions.
+Because the connector clears the buffer when it starts, a format change does not require any action.</p>
 </div>
 <div class="paragraph">
 <p>Additionally, when removing a Debezium Oracle connector that uses the Infinispan buffer, the persisted cache files are not removed from disk automatically.
-If the same buffer location will be used by a new connector deployment, the files should be removed manually before deploying the new connector.</p>
+A connector that is deployed with the same buffer location clears them when it starts.</p>
 </div>
 </td>
 </tr>
@@ -4278,7 +4280,7 @@ The following example shows a possible Ehcache configuration:</p>
 </div>
 </div>
 <div class="paragraph">
-<p>The following example shows an Ehcache configuration that includes both a global setting and specific settings for the <code>transactions</code>, <code>processedtransactions</code>, <code>schemachanges</code>, and <code>events</code> caches.</p>
+<p>The following example shows an Ehcache configuration that includes both a global setting and specific settings for the <code>transactions</code>, <code>processedtransactions</code>, and <code>events</code> caches.</p>
 </div>
 <div class="listingblock">
 <div class="title">Example configuration</div>
@@ -4288,7 +4290,6 @@ The following example shows a possible Ehcache configuration:</p>
   "log.mining.buffer.ehcache.global.config": "&lt;persistence directory=\"./data\"/&gt;",
   "log.mining.buffer.ehcache.transactions.config": "&lt;resources&gt;&lt;heap unit=\"entries\"&gt;512&lt;/entries&gt;&lt;disk unit=\"B\"&gt;1024000000&lt;/disk&gt;&lt;/resources&gt;",
   "log.mining.buffer.ehcache.processedtransactions.config": "&lt;resources&gt;&lt;heap unit=\"entries\"&gt;512&lt;/entries&gt;&lt;disk unit=\"B\"&gt;1024000000&lt;/disk&gt;&lt;/resources&gt;",
-  "log.mining.buffer.ehcache.schemachanges.config": "&lt;resources&gt;&lt;heap unit=\"entries\"&gt;512&lt;/entries&gt;&lt;disk unit=\"B\"&gt;1024000000&lt;/disk&gt;&lt;/resources&gt;",
   "log.mining.buffer.ehcache.events.config": "&lt;resources&gt;&lt;heap unit=\"entries\"&gt;512&lt;/entries&gt;&lt;disk unit=\"B\"&gt;1024000000&lt;/disk&gt;&lt;/resources&gt;"
 }</code></pre>
 </div>
@@ -10178,19 +10179,21 @@ When the connector re-reads previously mined logs, as can occur after a restart,
 <dt class="hdlist1"><code>memory</code></dt>
 <dd>
 <p>Uses the JVM process' heap to buffer all transaction data.
-Set this option if you don&#8217;t expect the connector to process a high number of long-running or large transactions.
-When this option is active, the buffer state is not persisted across restarts.
-Following a restart, recreate the buffer from the SCN value of the current offset.</p>
+Set this option if you don&#8217;t expect the connector to process a high number of long-running or large transactions.</p>
 </dd>
 <dt class="hdlist1"><code>infinispan_embedded</code></dt>
 <dd>
-<p>This option uses an embedded Infinispan cache to buffer transaction data and persist it to disk.</p>
+<p>This option uses an embedded Infinispan cache to buffer transaction data, which can overflow to disk.</p>
 </dd>
 <dt class="hdlist1"><code>infinispan_remote</code></dt>
 <dd>
-<p>This option uses a remote Infinispan cluster to buffer transaction data and persist it to disk.</p>
+<p>This option uses a remote Infinispan cluster to buffer transaction data.</p>
 </dd>
 </dl>
+</div>
+<div class="paragraph">
+<p>With every buffer type, the buffer state is not reused across restarts.
+Following a restart, the connector recreates the buffer from the SCN value of the current offset.</p>
 </div></div></td>
 </tr>
 <tr>
@@ -10331,17 +10334,6 @@ For more information, see <a href="#oracle-event-buffering-infinispan">Infinispa
 </tr>
 <tr>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p><a id="oracle-property-log-mining-buffer-infinispan-cache-schema-changes"></a><a href="#oracle-property-log-mining-buffer-infinispan-cache-schema-changes"><code>log.mining.buffer.infinispan.cache.schema_changes</code></a></p>
-</div></div></td>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>No default</p>
-</div></div></td>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>The XML configuration for the Infinispan schema changes cache.</p>
-</div></div></td>
-</tr>
-<tr>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
 <p><a id="oracle-property-log-mining-buffer-ehcache-global-config"></a><a href="#oracle-property-log-mining-buffer-ehcache-global-config"><code>log.mining.buffer.ehcache.global.config</code></a></p>
 </div></div></td>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
@@ -10378,18 +10370,6 @@ For more information, see <a href="#oracle-event-buffering-ehcache">Ehcache even
 </tr>
 <tr>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p><a id="oracle-property-log-mining-buffer-ehcache-schemachanges-config"></a><a href="#oracle-property-log-mining-buffer-ehcache-schemachanges-config"><code>log.mining.buffer.ehcache.schemachanges.config</code></a></p>
-</div></div></td>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>No default</p>
-</div></div></td>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>The XML configuration for the Ehcache schema changes configuration.
-For more information, see <a href="#oracle-event-buffering-ehcache">Ehcache event buffering</a>.</p>
-</div></div></td>
-</tr>
-<tr>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
 <p><a id="oracle-property-log-mining-buffer-ehcache-events-config"></a><a href="#oracle-property-log-mining-buffer-ehcache-events-config"><code>log.mining.buffer.ehcache.events.config</code></a></p>
 </div></div></td>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
@@ -10411,8 +10391,9 @@ For more information, see <a href="#oracle-event-buffering-ehcache">Ehcache even
 <p>Specifies whether the buffer state is deleted after the connector stops in a graceful, expected way.</p>
 </div>
 <div class="paragraph">
-<p>This setting only impacts buffer implementations that persist state across restarts, such as <code>infinispan</code>.
-The default behavior is that the buffer state is always retained between restarts.</p>
+<p>This setting only impacts buffer implementations that store state outside the JVM heap, such as <code>infinispan</code>.
+When set to <code>false</code>, the buffer state is left in place when the connector stops, and the connector clears it when it starts again.
+The connector never reuses the buffer state of a previous run; it mines the in-progress transactions again from its offsets.</p>
 </div>
 <div class="paragraph">
 <p>Set to <code>true</code> only in testing or development environments.</p>
@@ -14974,7 +14955,7 @@ The XStream outbound server is a container root database (<code>CDB$ROOT</code>)
 
 <div id="toc-rightbar"></div>    <footer class="footer">
         <div class="wrapper">
-            <div class="copyright">Copyright &copy; 2026 Debezium Community (Rev: <span class="truncated"><a href="https://github.com/debezium/debezium/commit/a7cc9fec28cb455ea9e668aec25379ca54164416">a7cc9fec</a></span>)
+            <div class="copyright">Copyright &copy; 2026 Debezium Community (Rev: <span class="truncated"><a href="https://github.com/debezium/debezium/commit/34ee4d674eea9ac8c5c1104fa1b0dca63130d144">34ee4d67</a></span>)
             
         </div>
     </footer>
