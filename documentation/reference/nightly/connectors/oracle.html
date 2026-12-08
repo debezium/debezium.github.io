@@ -4551,60 +4551,29 @@ When you write a value through a LOB locator, fill the row directly after you in
 <div class="paragraph">
 <p>Oracle records INTERNAL events in the redo log for out-of-line LOB operations.
 These events serve two purposes: they associate <code>ROW_ID</code> values with LOB data, and they mark the boundary between successive DML statements.
-The connector uses these boundaries to identify which events belong to a rolled-back statement during <code>ROLLBACK TO SAVEPOINT</code> processing.
-Set the <code>log.mining.include.internal.events</code> property to specify whether the connector captures <code>INTERNAL</code> events.
-The connector requires these events to accurately process <code>ROLLBACK TO SAVEPOINT</code> operations in transactions that modify LOB columns.</p>
+The connector uses these boundaries to identify which events belong to a rolled-back statement during <code>ROLLBACK TO SAVEPOINT</code> processing.</p>
 </div>
 <div class="paragraph">
 <p>When a table stores LOB data out-of-line, these events provide the connector with the row identifier that it needs to correctly correlate LOB changes with their parent DML operation.
 This correlation becomes critical when a transaction uses <code>ROLLBACK TO SAVEPOINT</code> to partially undo changes.
-In the absence of the <code>ROW_ID</code> information that an <code>INTERNAL</code> event provides, the connector cannot reliably determine which row a rolled-back LOB operation affects.
-In such scenarios, the connector might emit change events that contain stale LOB field values.</p>
+In the absence of the <code>ROW_ID</code> information that an <code>INTERNAL</code> event provides, the connector cannot reliably determine which row a rolled-back LOB operation affects.</p>
 </div>
 <div class="paragraph">
-<p>The <code>log.mining.include.internal.events</code> property controls whether the connector includes Oracle <code>INTERNAL</code> events in LogMiner queries.
-The <code>log.mining.include.internal.events</code> property accepts the following values:</p>
-</div>
-<div class="dlist">
-<dl>
-<dt class="hdlist1"><code>false</code></dt>
-<dd>
-<p>(Default) The connector excludes <code>INTERNAL</code> events from LogMiner queries.
-This setting reduces the volume of mined redo log data.
-However, after a <code>ROLLBACK TO SAVEPOINT</code> in a transaction that modifies out-of-line LOB columns, the connector might be unable to identify the boundary of the rolled-back statement.
-In that case, the connector might emit change events for the rolled-back statement, or emit change events that contain stale values for affected LOB fields.
-This applies regardless of the <code>lob.enabled</code> setting.</p>
-</dd>
-<dt class="hdlist1"><code>true</code></dt>
-<dd>
-<p>The connector includes <code>INTERNAL</code> events in LogMiner queries.
-This setting increases the volume of mined redo log data, but enables the connector to accurately process <code>ROLLBACK TO SAVEPOINT</code> operations for tables with out-of-line LOB columns.</p>
-</dd>
-</dl>
-</div>
-<div class="admonitionblock tip">
-<table>
-<tr>
-<td class="icon">
-<i class="fa icon-tip" title="Tip"></i>
-</td>
-<td class="content">
-<div class="paragraph">
-<p>If your application does not use <code>ROLLBACK TO SAVEPOINT</code> in transactions that modify tables with LOB columns, you can safely leave <code>log.mining.include.internal.events</code> set to <code>false</code>.
-Enable it only when you need accurate partial rollback handling for tables that store LOB data out-of-line.</p>
-</div>
-</td>
-</tr>
-</table>
+<p>Oracle can also roll back a statement that writes LOB or XML values part-way through and run it again.
+The redo log then contains both attempts of the statement, and only the second one completes.
+The <code>INTERNAL</code> events identify the abandoned first attempt, so that the connector does not emit it, either as a duplicate of a committed change or with values that were never committed.</p>
 </div>
 <div class="paragraph">
-<p>As an alternative to enabling LOB mining, you can set <code>lob.enabled</code> to <code>false</code> and configure the <a href="../post-processors/reselect-columns.html#reselect-columns-post-processor" class="xref page">Reselect columns post processor</a> to re-query LOB column values directly from the database.</p>
+<p>For these reasons, when the connector uses the <code>logminer</code> adapter, it always includes <code>INTERNAL</code> events in its LogMiner queries and buffers them with their transaction, regardless of the <code>lob.enabled</code> setting.
+To limit the volume of data that LogMiner returns, the connector does not request the redo SQL of these events, which it never reads.
+The events are never emitted.</p>
 </div>
 <div class="paragraph">
-<p>This approach avoids the overhead of mining LOB-specific redo log entries while still ensuring that change events contain correct LOB values, because the post processor retrieves the values directly from the source table.
-It does not remove the need for <code>INTERNAL</code> events.
-If transactions that modify tables with LOB columns use <code>ROLLBACK TO SAVEPOINT</code>, set <code>log.mining.include.internal.events</code> to <code>true</code> even when <code>lob.enabled</code> is <code>false</code>.
-The post processor cannot correct a change event that the connector should not have emitted.</p>
+<p>With the <code>logminer_unbuffered</code> adapter, the connector does not mine <code>INTERNAL</code> events, because LogMiner returns only committed changes and applies a rollback to a savepoint itself.</p>
+</div>
+<div class="paragraph">
+<p>As an alternative to enabling LOB mining, you can set <code>lob.enabled</code> to <code>false</code> and configure the <a href="../post-processors/reselect-columns.html#reselect-columns-post-processor" class="xref page">Reselect columns post processor</a> to re-query LOB column values directly from the database.
+This approach avoids the overhead of mining LOB-specific redo log entries while still ensuring that change events contain correct LOB values, because the post processor retrieves the values directly from the source table.</p>
 </div>
 </div>
 </div>
@@ -10737,33 +10706,6 @@ This configuration is ignored when using the XStream or OpenLogReplicator adapte
 </tr>
 <tr>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p><a id="oracle-property-log-mining-include-internal-events"></a><a href="#oracle-property-log-mining-include-internal-events"><code>log.mining.include.internal.events</code></a></p>
-</div></div></td>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p><code>false</code></p>
-</div></div></td>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>Specifies whether the connector captures <code>INTERNAL</code> events.
-Set one of the following values:
-<code>false</code>:: (default) The connector does not capture <code>INTERNAL</code> events.
-Set this option to reduce the volume of redo log data that the connector processes.
-After a partial rollback of a transaction that modifies externally stored LOB data, the connector might emit change events for rolled-back statements, or change events that contain stale values for the affected LOB fields.
-This option applies regardless of the <code>lob.enabled</code> setting.</p>
-</div>
-<div class="dlist">
-<dl>
-<dt class="hdlist1"><code>true</code></dt>
-<dd>
-<p>The connector captures <code>INTERNAL</code> events.
-Set this option to enable the connector to accurately handle <code>ROLLBACK TO SAVEPOINT</code> operations for tables with out-of-line LOB columns.
-This option can result in an increased volume of redo log data.
-For more information, see <a href="#capturing-large-object-data">Capturing large object data</a>.</p>
-</dd>
-</dl>
-</div></div></td>
-</tr>
-<tr>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
 <p><a id="oracle-property-lob-enabled"></a><a href="#oracle-property-lob-enabled"><code>lob.enabled</code></a></p>
 </div></div></td>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
@@ -15000,7 +14942,7 @@ The XStream outbound server is a container root database (<code>CDB$ROOT</code>)
 
 <div id="toc-rightbar"></div>    <footer class="footer">
         <div class="wrapper">
-            <div class="copyright">Copyright &copy; 2026 Debezium Community (Rev: <span class="truncated"><a href="https://github.com/debezium/debezium/commit/fc32b80217f84a47f07dcb931ab6de529903165c">fc32b802</a></span>)
+            <div class="copyright">Copyright &copy; 2026 Debezium Community (Rev: <span class="truncated"><a href="https://github.com/debezium/debezium/commit/f02def1b3ee34a000cf091a6a643a05e500f73e4">f02def1b</a></span>)
             
         </div>
     </footer>
