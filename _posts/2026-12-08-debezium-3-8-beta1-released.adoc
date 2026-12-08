@@ -1,0 +1,562 @@
+---
+layout: post
+title:  Debezium 3.8.0.Beta1 Released
+date:   2026-12-08
+tags:   [ releases, mongodb, mysql, mariadb, postgres, sqlserver, cassandra, oracle, db2, vitess, outbox, spanner, jdbc, informix, ibmi, cockroachdb, yashandb, ingres, tidb, milvus, sqlite, cli, elasticsearch ]
+author: ccranfor
+extraClasses: release-v2
+image: /assets/images/2026-12-08-debezium-3-8-beta1-released/social-card.png
+twitter_image: /assets/images/2026-12-08-debezium-3-8-beta1-released/social-card.png
+---
+
+As the year draws to a close, we're pleased to announce **Debezium 3.8.0.Beta1**, the first beta release of the 3.8 series.
+
+This release brings a rebuilt transaction buffer for the Oracle connector that uses far less memory and handles rare transaction edge cases more reliably.
+The PostgreSQL connector adds support for PostgreSQL 19, and the Debezium Quarkus extensions gain new ways to build change data capture applications.
+There are also many bug fixes across the connectors, especially for CockroachDB.
+
+Read on for the full details!
+
++++<!-- more -->+++
+
+* link:#new-features-and-improvements[New features and improvements]
+* link:#other-changes[Other changes]
+
+[id="new-features-and-improvements"]
+== New Features and Improvements
+
+The following covers all new features and improvements, grouped by connector component area.
+
+[cols="25%,25%,25%,25%"]
+|===
+|link:#new-features-and-improvements-debezium-core[Debezium Core]
+|link:#new-features-and-improvements-debezium-oracle[Debezium for Oracle]
+|link:#new-features-and-improvements-debezium-postgresql[Debezium for PostgreSQL]
+|link:#new-features-and-improvements-debezium-quarkus-extension[Debezium Quarkus Extensions]
+
+|link:#new-features-and-improvements-debezium-operator[Debezium Operator]
+|link:#new-features-and-improvements-debezium-platform[Debezium Platform]
+|link:#new-features-and-improvements-debezium-server[Debezium Server]
+|link:#new-features-and-improvements-debezium-cli[Debezium CLI]
+
+|link:#new-features-and-improvements-debezium-yashandb[Debezium for YashanDB]
+|
+|
+|
+
+|===
+
+[id="new-features-and-improvements-debezium-core"]
+=== Debezium Core
+
+==== AI decision transform for change events
+
+Debezium now includes a new single message transform, `DecisionToHeaders`, that asks an AI decision service questions about each change event.
+You choose which fields of the record are sent and which questions are asked.
+A question can be answered with yes or no, a choice from a list, or a score.
+
+The answers are written to the record headers with the `+__debezium.ai.decision.+` prefix.
+The key, the value, and the schemas of the record are never modified.
+This makes it possible to classify or flag change events, for example to route or filter them downstream, without changing the event payload.
+The transform uses the hosted Jev decision service by default, and it can also use a self-hosted Kev server.
+It requires Java 21 or later.
+
+Please be aware that the selected fields of every event are sent to the decision service.
+We recommend sending only the fields that are needed to answer the questions, and making sure you are allowed to share that data with the service provider.
+
+The following example classifies each change to a product by its name and description.
+The content-based router then sends each event to a topic for the team that should handle it, based on the `category` header.
+We recommend supplying the API key through a Kafka Connect `ConfigProvider` rather than writing it into the connector configuration.
+(https://github.com/debezium/dbz/issues/3125[dbz#3125])
+
+[source,properties]
+----
+transforms=decision,route
+transforms.decision.type=io.debezium.ai.decision.DecisionToHeaders
+transforms.decision.decision.provider=jev
+transforms.decision.jev.api.key=${file:/secrets/jev.properties:api.key}
+transforms.decision.state.fields=after.name,after.description
+transforms.decision.questions=category
+transforms.decision.questions.category.type=choice
+transforms.decision.questions.category.instructions=Which team should handle this product change?
+transforms.decision.questions.category.criteria.MARKETING=Promotion and positioning
+transforms.decision.questions.category.criteria.SHIPPING=Logistics and delivery
+transforms.decision.questions.category.criteria.SAFETY=Hazards and recalls
+
+transforms.route.type=io.debezium.transforms.ContentBasedRouter
+transforms.route.language=jsr223.groovy
+transforms.route.topic.expression=header['__debezium.ai.decision.category']?.value == 'SAFETY' ? 'products.safety' : header['__debezium.ai.decision.category']?.value == 'SHIPPING' ? 'products.shipping' : header['__debezium.ai.decision.category']?.value == 'MARKETING' ? 'products.marketing' : null
+----
+
+==== Custom transaction contexts are honored by the core connectors
+
+The `transaction.metadata.factory` option lets you plug in your own transaction context and transaction struct maker.
+Until now, the MySQL, MariaDB, MongoDB, PostgreSQL, SQL Server, and Oracle connectors only used the struct maker.
+A custom transaction context was silently replaced by the default one.
+
+These connectors now create and restore the transaction context through the configured factory.
+Extra per-transaction state that a custom context keeps in the offsets, such as a tenant identifier collected from a transaction's events, is now preserved across connector restarts.
+The MongoDB connector also no longer discards stored transaction state when it restarts in the middle of a transaction.
+
+As an example, the following factory adds the tenant of each transaction to its transaction `END` event.
+It has three parts:
+
+* The struct maker sees every change event of the transaction. It reads the `tenant_id` column from the first event and stores the value in the transaction context.
+* The transaction context writes the tenant to the offsets and reads it back when the connector restarts, so a transaction that spans a restart keeps its tenant.
+* The struct maker adds a `tenant` field to the transaction metadata schema and writes the tenant to the `END` event.
+
+Because connectors call `getTransactionContext()` each time they create an offset context, the factory must return a new instance on every call.
+The example reads the `before` and `after` fields as structs, which matches the relational connectors.
+(https://github.com/debezium/dbz/issues/3242[dbz#3242])
+
+[source,java]
+----
+package com.example.cdc;
+
+import java.time.Instant;
+import java.util.Map;
+
+import org.apache.kafka.connect.data.Field;
+import org.apache.kafka.connect.data.Schema;
+import org.apache.kafka.connect.data.SchemaBuilder;
+import org.apache.kafka.connect.data.Struct;
+
+import io.debezium.config.Configuration;
+import io.debezium.data.Envelope;
+import io.debezium.pipeline.spi.OffsetContext;
+import io.debezium.pipeline.txmetadata.DefaultTransactionMetadataFactory;
+import io.debezium.pipeline.txmetadata.DefaultTransactionStructMaker;
+import io.debezium.pipeline.txmetadata.TransactionContext;
+import io.debezium.pipeline.txmetadata.TransactionStructMaker;
+
+public class TenantTransactionMetadataFactory extends DefaultTransactionMetadataFactory {
+
+    private final Configuration configuration;
+
+    public TenantTransactionMetadataFactory(Configuration configuration) {
+        super(configuration);
+        this.configuration = configuration;
+    }
+
+    @Override
+    public TransactionContext getTransactionContext() {
+        return new TenantTransactionContext();
+    }
+
+    @Override
+    public TransactionStructMaker getTransactionStructMaker() {
+        return new TenantTransactionStructMaker(configuration);
+    }
+
+    public static class TenantTransactionContext extends TransactionContext {
+
+        private static final String OFFSET_TENANT = "transaction_tenant";
+
+        private String tenant;
+
+        public String getTenant() {
+            return tenant;
+        }
+
+        public void setTenant(String tenant) {
+            this.tenant = tenant;
+        }
+
+        @Override
+        public void endTransaction() {
+            super.endTransaction();
+            tenant = null;
+        }
+
+        @Override
+        public Map<String, Object> store(Map<String, Object> offset) {
+            super.store(offset);
+            if (tenant != null) {
+                offset.put(OFFSET_TENANT, tenant);
+            }
+            return offset;
+        }
+
+        @Override
+        public TransactionContext newTransactionContextFromOffsets(Map<String, ?> offsets) {
+            final TransactionContext loaded = TransactionContext.load(offsets);
+            final TenantTransactionContext context = new TenantTransactionContext();
+            context.setTransactionId(loaded.getTransactionId());
+            context.putPerTableEventCount(loaded.getPerTableEventCount());
+            context.setTotalEventCount(loaded.getTotalEventCount());
+            context.setTenant((String) offsets.get(OFFSET_TENANT));
+            return context;
+        }
+    }
+
+    public static class TenantTransactionStructMaker extends DefaultTransactionStructMaker {
+
+        private static final String TENANT_COLUMN = "tenant_id";
+        private static final String TENANT_FIELD = "tenant";
+
+        public TenantTransactionStructMaker(Configuration config) {
+            super(config);
+            // Add an optional tenant field to the schema of the BEGIN and END events
+            final Schema base = transactionValueSchema;
+            final SchemaBuilder builder = SchemaBuilder.struct().name(base.name()).version(base.version());
+            for (Field field : base.fields()) {
+                builder.field(field.name(), field.schema());
+            }
+            transactionValueSchema = builder.field(TENANT_FIELD, Schema.OPTIONAL_STRING_SCHEMA).build();
+        }
+
+        @Override
+        public Struct addTransactionBlock(OffsetContext offsetContext, long dataCollectionEventOrder, Struct value) {
+            // Called for every change event of the transaction with the event's envelope
+            final TenantTransactionContext context = (TenantTransactionContext) offsetContext.getTransactionContext();
+            if (context.getTenant() == null) {
+                context.setTenant(tenantOf(value));
+            }
+            return super.addTransactionBlock(offsetContext, dataCollectionEventOrder, value);
+        }
+
+        @Override
+        public Struct buildEndTransactionValue(OffsetContext offsetContext, Instant timestamp) {
+            final Struct value = super.buildEndTransactionValue(offsetContext, timestamp);
+            value.put(TENANT_FIELD, ((TenantTransactionContext) offsetContext.getTransactionContext()).getTenant());
+            return value;
+        }
+
+        private static String tenantOf(Struct value) {
+            Struct row = value.getStruct(Envelope.FieldName.AFTER);
+            if (row == null) {
+                // A delete event has no after state
+                row = value.getStruct(Envelope.FieldName.BEFORE);
+            }
+            if (row == null || row.schema().field(TENANT_COLUMN) == null) {
+                return null;
+            }
+            final Object tenant = row.get(TENANT_COLUMN);
+            return tenant != null ? tenant.toString() : null;
+        }
+    }
+}
+----
+
+To use the factory, add its JAR to the connector's plugin directory and set it in the connector configuration:
+
+[source,properties]
+----
+provide.transaction.metadata=true
+transaction.metadata.factory=com.example.cdc.TenantTransactionMetadataFactory
+----
+
+[id="new-features-and-improvements-debezium-oracle"]
+=== Debezium for Oracle
+
+==== A smaller and more reliable transaction buffer
+
+The LogMiner buffered adapter has a rebuilt transaction buffer in this release.
+Each buffered change now uses about half the memory it did before, or roughly a quarter with compression, which is enabled by default.
+Throughput stays about the same.
+
+The connector now stores changes as it reads them and processes them only when their transaction commits.
+Changes from rolled-back transactions are never parsed, and schema changes are applied in transaction order.
+Because the connector now sees the whole transaction before it emits anything, several long-standing correctness problems are also fixed:
+
+* Rows of a multi-row `INSERT`, such as a JDBC batch, `INSERT ... SELECT`, or `FORALL`, that were rolled back to a savepoint are no longer emitted.
+* When Oracle abandons a LOB or XML statement part-way and runs it again, only the completed attempt is emitted. Previously, a committed statement could be emitted twice, or with values that were never committed.
+* With `lob.enabled` set to `true`, events are emitted in the order the changes were made, across tables and across rows of the same transaction. Each statement now produces its own event, rather than later changes to a row being merged into its first event.
+* A transaction that started before the current mining session is matched reliably, so its commit is no longer missed.
+
+Most deployments do not need any configuration changes.
+We cover the changes in detail, including tuning and upgrade guidance, in an upcoming dedicated blog post.
+(https://github.com/debezium/dbz/issues/2935[dbz#2935], https://github.com/debezium/dbz/issues/2943[dbz#2943], https://github.com/debezium/dbz/issues/2634[dbz#2634], https://github.com/debezium/dbz/issues/3100[dbz#3100], https://github.com/debezium/dbz/issues/3226[dbz#3226], https://github.com/debezium/dbz/issues/3236[dbz#3236])
+
+Please be aware of the following when upgrading:
+
+* A buffer that an earlier version persisted with Ehcache or Infinispan is cleared at startup, and the connector reads the open transactions again from its offsets. The first start can take longer if long transactions were open.
+* Several Ehcache and Infinispan cache options are no longer used and log a warning when set. We recommend removing them from your connector configuration when convenient.
+* The connector now always reads Oracle's `INTERNAL` rows, which it needs to recognize a statement that Oracle ran twice. LOB-heavy workloads read more rows from LogMiner as a result. The `log.mining.include.internal.events` option is no longer used and logs a warning when set, so we recommend removing it from your connector configuration.
+* The new optional settings `log.mining.buffer.compression`, `log.mining.buffer.chunk.size`, and `log.mining.buffer.growth.max` let you tune the buffer. The defaults suit most deployments.
+
+==== Redo log changes during a read are retried
+
+On a busy database, Oracle can switch or reuse a redo log between the moment the connector collects the list of logs and the moment LogMiner reads them.
+Oracle then reports an error such as `ORA-00310`, `ORA-00308`, or `ORA-01368` while the connector reads its changes.
+
+Previously, the connector handled these errors in different ways:
+
+* An `ORA-00310` while reading results was treated as the end of the data, so changes that were not read yet could be skipped.
+* The same race at the start of a read, which is common on Oracle RAC, restarted the task.
+* With static online redo log names, the race appears as `ORA-01368`, which stopped the connector.
+
+The connector now discards what the failed read added to the buffer, collects the logs again, and reads the same range in a new LogMiner session.
+Nothing is buffered twice, and nothing is skipped.
+If the same read fails five times in a row, the connector raises the error.
+For `ORA-00310` and `ORA-01368`, it then restarts according to `errors.max.retries`.
+For `ORA-00308`, it stops, because that error can also mean that an archive log is really missing.
+This applies to both the `logminer` and `logminer_unbuffered` adapters.
+(https://github.com/debezium/dbz/issues/2504[dbz#2504], https://github.com/debezium/dbz/issues/2813[dbz#2813], https://github.com/debezium/dbz/issues/3177[dbz#3177])
+
+==== Configurable pause between mining passes
+
+The connector pauses for one second between LogMiner mining passes.
+This pause is now configurable with the new `log.mining.poll.interval.ms` option.
+The default stays at `1000` milliseconds, so existing deployments behave as before.
+
+Increasing the value reduces how often the connector queries the database, which can help lower the load on low-traffic systems.
+The option applies to both the buffered and unbuffered LogMiner adapters.
+(https://github.com/debezium/dbz/issues/3116[dbz#3116])
+
+[id="new-features-and-improvements-debezium-postgresql"]
+=== Debezium for PostgreSQL
+
+==== Support for PostgreSQL 19
+
+Debezium now supports PostgreSQL 19.
+The connector is tested against PostgreSQL 19 with both the `pgoutput` and `decoderbufs` plugins.
+A `quay.io/debezium/postgres:19` container image is also available for testing.
+(https://github.com/debezium/dbz/issues/2228[dbz#2228])
+
+==== PostgreSQL 14 removed from the support matrix
+
+PostgreSQL 14 reached its upstream end of life on November 12, 2026, so it is no longer part of the connector's support and test matrix.
+The connector now supports PostgreSQL 15 through 19.
+If you still run PostgreSQL 14, we recommend planning an upgrade to a supported version.
+(https://github.com/debezium/dbz/issues/3178[dbz#3178])
+
+==== PostgreSQL JDBC driver updated to 42.7.15
+
+The PostgreSQL JDBC driver has been updated to 42.7.15, a security release of the driver.
+The update applies to the PostgreSQL connector, and also to the CockroachDB connector and to the JDBC sink when it writes to PostgreSQL or CockroachDB.
+
+The new driver brings two changes in behavior that you should be aware of before upgrading:
+
+* The driver now rejects an invalid value for its `ssl` property when `sslmode` is not set. If you pass driver properties through to the connection, we recommend checking those settings.
+* The driver now looks up tables and columns by name with an operator that older CockroachDB patch releases do not accept. The CockroachDB connector and the JDBC sink need CockroachDB v24.3.38, v25.2.30, v25.4.22, v26.2.13, v26.3.7, v26.4.2, or a later patch release of those versions. At the time of writing, no patch release of v24.1, v25.3, or v26.1 accepts the operator. With an older release, the CockroachDB connector now fails with an error that explains that CockroachDB needs to be upgraded.
+
+We recommend upgrading CockroachDB to one of these patch releases before you upgrade Debezium.
+(https://github.com/debezium/dbz/issues/3219[dbz#3219], https://github.com/debezium/dbz/issues/3240[dbz#3240])
+
+[id="new-features-and-improvements-debezium-quarkus-extension"]
+=== Debezium Quarkus Extensions
+
+==== Schema change events delivered to a bean method
+
+The new `@CapturingSchemaChange` annotation delivers schema change events to a method in a CDI bean.
+These are the events that connectors emit when `include.schema.changes` is enabled.
+Previously, they reached `@Capturing` methods mixed in with data change events, and applications had to inspect the schema to recognize them.
+
+The method receives a `SchemaChange` object that exposes the DDL, the affected database and schema, and the structure of the changed tables.
+It is called at the position the schema change has in the stream, so the events before it have already been delivered and the events after it have not.
+When an engine has a `@CapturingSchemaChange` method, its schema change events are no longer passed to `@Capturing` methods.
+(https://github.com/debezium/dbz/issues/1350[dbz#1350])
+
+[source,java]
+----
+@ApplicationScoped
+public class SchemaChangeListener {
+
+    @CapturingSchemaChange
+    public void onSchemaChange(SchemaChange change) {
+        // apply your logic
+    }
+}
+----
+
+==== Debezium Bridge extension
+
+A new Quarkus extension, `io.debezium.quarkus:debezium-quarkus-bridge`, connects the Debezium Quarkus extensions to the sinks of Debezium Server.
+A Quarkus application, or even a JBang script, can now send changes to any Debezium Server sink without implementing its own `@Capturing` method.
+In effect, the application becomes a lightweight Debezium Server.
+
+To use it, add the bridge and the Debezium Server sink you want as dependencies.
+Sink settings use the `quarkus.debezium.sink.` prefix and accept the same properties as the `debezium.sink.` settings of Debezium Server.
+(https://github.com/debezium/dbz/issues/2194[dbz#2194])
+
+==== More robust native builds
+
+The Quarkus extensions now register classes for native image reflection based on the interfaces Debezium uses, rather than on hand-maintained lists of classes.
+Previously, a newly added implementation could be missed, which only showed up as a failing native build or a missing class at runtime.
+
+Every implementation of these interfaces is now registered automatically, including implementations provided by your own application.
+This makes native builds of applications that use the Debezium Quarkus extensions more reliable.
+(https://github.com/debezium/dbz/issues/3113[dbz#3113])
+
+[id="new-features-and-improvements-debezium-operator"]
+=== Debezium Operator
+
+==== Pod failures reported in the DebeziumServer status
+
+When a Debezium Server pod failed, for example with `CrashLoopBackOff` because of an invalid configuration, the `DebeziumServer` resource only reported that the deployment was in progress.
+It was not possible to tell a failed server apart from one that was still starting.
+
+The operator now detects terminal pod failures, such as `CrashLoopBackOff` or image pull errors, and reports them in the status conditions of the `DebeziumServer` resource.
+Users and automation tools can now see failures that need manual intervention without inspecting the pods directly.
+(https://github.com/debezium/dbz/issues/2857[dbz#2857])
+
+[id="new-features-and-improvements-debezium-platform"]
+=== Debezium Platform
+
+==== Snapshot progress on the pipeline list
+
+The pipeline listing page now shows a small badge next to the pipeline name while a snapshot is in progress.
+The badge appears for running initial snapshots and for running or paused incremental snapshots, and it is hidden otherwise.
+Hovering over the badge shows the snapshot type and state, such as "Incremental Running", and clicking it opens the pipeline's snapshot monitoring tab.
+(https://github.com/debezium/dbz/issues/2876[dbz#2876])
+
+image::https://github.com/user-attachments/assets/9da8ea0d-353b-444c-a6cf-a64315695106[width=700,title="Snapshot progress indicators on the pipeline list",align="center"]
+
+==== Pipeline logs streamed with Server-Sent Events
+
+The pipeline log streaming endpoint, `/api/pipelines/{id}/logs/stream`, now uses Server-Sent Events (SSE) instead of WebSocket.
+SSE runs over plain HTTP, so the endpoint is secured with the same bearer token authentication as the other REST endpoints.
+It also works well with standard HTTP infrastructure such as proxies and OpenShift routes.
+
+The Platform UI has been updated to use the new endpoint.
+Please be aware that this is a protocol change.
+If you have your own tooling that streams pipeline logs over WebSocket, we recommend updating it to consume the `text/event-stream` response instead.
+(https://github.com/debezium/dbz/issues/3004[dbz#3004], https://github.com/debezium/dbz/issues/3071[dbz#3071])
+
+[id="new-features-and-improvements-debezium-server"]
+=== Debezium Server
+
+==== Stopping the server after an initial-only snapshot
+
+With `snapshot.mode` set to `initial_only`, the connector stops producing events once the snapshot is done, but Debezium Server kept running.
+Scripts that run snapshot-only jobs had to guess when the snapshot was fully delivered.
+
+The new `debezium.shutdown.after.snapshot` option makes the server stop on its own.
+The server waits until the sink has handled the last snapshot event, commits the offsets, and then exits with code `0`.
+If the sink fails, it exits with a non-zero code instead.
+This gives scripts and supervisors a reliable signal that the snapshot was fully delivered.
+The option requires a single task and a single captured database.
+(https://github.com/debezium/dbz/issues/195[dbz#195])
+
+[source,properties]
+----
+debezium.source.snapshot.mode=initial_only
+debezium.shutdown.after.snapshot=true
+----
+
+[id="new-features-and-improvements-debezium-cli"]
+=== Debezium CLI
+
+==== Component catalog loaded from an OCI registry
+
+The Debezium CLI previously relied on a fixed, built-in catalog for information about sources and sinks.
+It now downloads the component descriptors from an OCI registry.
+This means new connectors and sinks can appear in the CLI without the catalog being maintained by hand.
+(https://github.com/debezium/dbz/issues/2817[dbz#2817])
+
+[id="new-features-and-improvements-debezium-yashandb"]
+=== Debezium for YashanDB
+
+==== Support for MySQL compatibility mode
+
+The YashanDB connector now supports YashanDB databases that run in MySQL compatibility mode.
+Native mode remains the default.
+
+In MySQL mode, tables are identified as `database.table`, and databases are filtered with `schema.include.list` and `schema.exclude.list`.
+DDL is parsed with the Debezium MySQL grammar.
+Unsigned integer types are widened to keep their full range, and a new `bigint.unsigned.handling.mode` option controls how `BIGINT UNSIGNED` values are represented.
+`TIME` columns are emitted as strings, so that negative durations and durations beyond 24 hours are preserved.
+
+Because table identifiers differ between the two modes, we recommend using a separate topic prefix and schema history when you switch an existing connector to MySQL mode.
+Please also be aware that additional YStream options are now set as individual properties with the `ystream.additional.properties.` prefix.
+If you use the former comma-separated `ystream.additional.properties` setting, we recommend replacing it with individually prefixed properties when upgrading.
+MySQL mode is enabled with the following YStream option:
+(https://github.com/debezium/dbz/issues/3014[dbz#3014])
+
+[source,json]
+----
+{
+  "ystream.additional.properties.mysql.mode": "true"
+}
+----
+
+[id="other-changes"]
+== Other fixes
+
+// [Debezium Core]
+* `BaseSourceTask` ignores the `errors.max.retries` count for retriable exceptions (https://github.com/debezium/dbz/issues/2009[dbz#2009])
+* Chronicle Queue storage does not release its queue files on close on Windows (https://github.com/debezium/dbz/issues/3168[dbz#3168])
+* `HeaderToValue` caches the updated schema by value schema only, so a record with fewer headers breaks later records (https://github.com/debezium/dbz/issues/3203[dbz#3203])
+// [Debezium for MongoDB]
+* Finalize the MongoDB sink connector implementation on the sink framework, including documentation (https://github.com/debezium/dbz/issues/1306[dbz#1306])
+// [Debezium for MySQL]
+* Reduce connector heap usage when capturing many databases with identical table layouts (https://github.com/debezium/dbz/issues/2874[dbz#2874])
+* Several MySQL DDL fixes for empty hexadecimal literals (`X''`) and a `StackOverflowError` on long quoted literals (https://github.com/debezium/dbz/issues/3080[dbz#3080], https://github.com/debezium/dbz/issues/3183[dbz#3183])
+// [Debezium for Oracle]
+* Deferred transaction retention is not applied when the SCN-by-time lookup fails (https://github.com/debezium/dbz/issues/3126[dbz#3126])
+* Several Oracle DDL fixes for list partitions with multiple columns, multiple value tuples, and `NULL`, `DATE`, or mixed-type values (https://github.com/debezium/dbz/issues/3137[dbz#3137], https://github.com/debezium/dbz/issues/3179[dbz#3179], https://github.com/debezium/dbz/issues/3207[dbz#3207])
+* The re-select fallback check throws a `NullPointerException` when the error has no `SQLException` cause (https://github.com/debezium/dbz/issues/3139[dbz#3139])
+// [Debezium for PostgreSQL]
+* The connector retries forever on an invalidated replication slot while the task stays `RUNNING` (https://github.com/debezium/dbz/issues/2430[dbz#2430])
+* Read-only incremental snapshot fixes for a snapshot that stops after a restart and for a failed chunk query that stops the connector or stalls the round (https://github.com/debezium/dbz/issues/3147[dbz#3147], https://github.com/debezium/dbz/issues/3197[dbz#3197])
+// [Debezium for SQL Server]
+* The connector hangs in a blocking snapshot when a "Capture Instance COMPLETED" notification goes through the sink channel (https://github.com/debezium/dbz/issues/3224[dbz#3224])
+// [Debezium JDBC sink]
+* Concurrent schema evolution fails with `ORA-01430` after a lock conflict when the target database is Oracle (https://github.com/debezium/dbz/issues/3134[dbz#3134])
+* The `snake_case` naming style drops the underscore after a single digit (`line1Address` becomes `line_1address`) (https://github.com/debezium/dbz/issues/3194[dbz#3194])
+// [Debezium Quarkus Extensions]
+* Calling `registry.stop()` from a `SnapshotCompleted` observer causes a deadlock and an `InterruptedException` (https://github.com/debezium/dbz/issues/2964[dbz#2964])
+// [Debezium Platform]
+* Smaller UI fixes, including description text for the Db2 source and the destination connectors (https://github.com/debezium/dbz/issues/1966[dbz#1966], https://github.com/debezium/dbz/issues/3190[dbz#3190])
+* The MySQL source table selector lists every database of the server and breaks the UI (https://github.com/debezium/dbz/issues/3066[dbz#3066])
+// [Debezium Server]
+* The Debezium Server 3.6.0 image is missing `org.apache.avro` (https://github.com/debezium/dbz/issues/2233[dbz#2233])
+* Debezium Server 3.7 and later no longer writes delete tombstones to Kafka because `tombstones.on.delete` is forced to `false` (https://github.com/debezium/dbz/issues/3133[dbz#3133])
+* Zerobus sink waits for another flush timeout on each stream at shutdown after a flush times out (https://github.com/debezium/dbz/issues/3140[dbz#3140])
+// [Debezium CLI]
+* Fixes for `debezium init` templates that put `topic.prefix` under the sink, and for `debezium catalog list` failing to deserialize catalog components (https://github.com/debezium/dbz/issues/3130[dbz#3130], https://github.com/debezium/dbz/issues/3132[dbz#3132])
+// [Debezium for CockroachDB]
+* `cockroachdb.changefeed.include.updated` is described as column-level update information, but it is the commit timestamp option (https://github.com/debezium/dbz/issues/2926[dbz#2926])
+* Several fixes for duplicate or missing changes, including deduplication of re-emitted events, changefeed reuse by topic prefix, tables added to `table.include.list` after a restart, and cursors with more than one changefeed (https://github.com/debezium/dbz/issues/2927[dbz#2927], https://github.com/debezium/dbz/issues/3157[dbz#3157], https://github.com/debezium/dbz/issues/3158[dbz#3158], https://github.com/debezium/dbz/issues/3159[dbz#3159])
+* Several fixes for snapshot and incremental snapshot records, including changes before the first resolved timestamp emitted as snapshot reads, null keys on deletes, the `source.snapshot` value, and records that differ from the change events of the same rows (https://github.com/debezium/dbz/issues/3142[dbz#3142], https://github.com/debezium/dbz/issues/3151[dbz#3151], https://github.com/debezium/dbz/issues/3152[dbz#3152], https://github.com/debezium/dbz/issues/3243[dbz#3243])
+* Several fixes for error handling, so that errors no retry can fix are no longer retried forever, events that cannot be processed fail the connector when `event.processing.failure.handling.mode` is `fail`, and failed or canceled changefeed jobs are detected (https://github.com/debezium/dbz/issues/3153[dbz#3153], https://github.com/debezium/dbz/issues/3161[dbz#3161], https://github.com/debezium/dbz/issues/3162[dbz#3162], https://github.com/debezium/dbz/issues/3163[dbz#3163])
+* Several configuration fixes, including validation of invalid settings, unreachable databases, and refused changefeed options when the connector is created, quoted values in `cockroachdb.changefeed.sink.options`, and `connection.validation.timeout.seconds` having no effect (https://github.com/debezium/dbz/issues/3154[dbz#3154], https://github.com/debezium/dbz/issues/3160[dbz#3160], https://github.com/debezium/dbz/issues/3165[dbz#3165], https://github.com/debezium/dbz/issues/3166[dbz#3166], https://github.com/debezium/dbz/issues/3241[dbz#3241])
+* `NullPointerException` when a changefeed has to be created without `cockroachdb.changefeed.sink.uri` (https://github.com/debezium/dbz/issues/3167[dbz#3167])
+* The connector emits a delete for an update when the changefeed uses `split_column_families` (https://github.com/debezium/dbz/issues/3181[dbz#3181])
+* An integer column with a sequence default is emitted as a string (https://github.com/debezium/dbz/issues/3258[dbz#3258])
+// [Debezium for IBMi]
+* A snapshot fails in its cleanup step while closing connections in the pool that were already closed (https://github.com/debezium/dbz/issues/1886[dbz#1886])
+// [BinaryLog Client]
+* `MariadbGtidEventDataDeserializer` parses the domain ID and server ID as signed integers, producing negative values for IDs of `2^31` and above (https://github.com/debezium/dbz/issues/3169[dbz#3169])
+
+In total, https://github.com/orgs/debezium/projects/5/views/6?query=sort%3Aupdated-desc+is%3Aopen&filterQuery=status%3AReleased+iteration%3A3.8.0.Beta1[105 issues] were resolved in Debezium 3.8.0.Beta1.
+The list of changes can also be found in our link:/releases/3.8/release-notes#release-3.8.0-beta1[release notes].
+
+A big thank you to all the contributors from the community who worked diligently on this release:
+ +
+https://github.com/itsKarad[Aditya Karad],
+https://github.com/adityasipani[Aditya Sipani],
+https://github.com/aindriu-aiven[Aindriu Lavelle],
+https://github.com/AlvarVG[Alvar Viana Gomez],
+https://github.com/mightbeanshuu[Anshu Aman],
+https://github.com/bhuvan-somisetty[Bhuvan Somisetty],
+https://github.com/CharoenwitKunna[Chareonwit Kunna],
+https://github.com/Naros[Chris Cranford],
+https://github.com/DanGrabski[Dan Grabski],
+https://github.com/EderJCosta[Éder Júlio Costa],
+https://github.com/felixdoerre[Felix Dörre],
+https://github.com/kmos[Giovanni Panice],
+https://github.com/Guntupalli-Sabarish[Guntupalli Chinmayai Sai Sabarish],
+https://github.com/indraraj[Indra Shukla],
+https://github.com/jpechane[Jiri Pechanec],
+https://github.com/KMohnishM[Kodukulla Mohnish Mythreya],
+https://github.com/Maxbey[Maksim Beiner],
+https://github.com/marmichalski[Marcin Michalski],
+https://github.com/mfvitale[Mario Fiore Vitale],
+https://github.com/JustMaris[Māris Popēns],
+https://github.com/MatheusFlausino[Matheus Flausino],
+https://github.com/pxcamus[Philippe Camus],
+https://github.com/RafaelrainBR[Rafael Rain],
+https://github.com/rajusurarapu149[Raju Surarapu],
+https://github.com/rk3rn3r[René Kerner],
+https://github.com/roldanbob[Robert Roldan],
+https://github.com/Suchetan1265[Suchetan Mukherjee],
+https://github.com/TimurRakhmatullin86[Timur Rakhmatullin],
+https://github.com/vatsalyagoel[Vatsalya Goel],
+https://github.com/vsantonastaso[Vincenzo Santonastaso],
+https://github.com/viragtripathi[Virag Tripathi],
+https://github.com/vjuranek[Vojtech Juranek],
+https://github.com/wagnercsantos[Wagner Santos],
+https://github.com/ZdravkoDonev-redis[Zdravko Donev], and
+https://github.com/Tlinian[林石培]!
