@@ -4099,6 +4099,15 @@ After a change is committed, the connector writes the change event from the buff
 The connector drops change events that are discarded by a rollback.</p>
 </div>
 <div class="paragraph">
+<p>Every buffer type keeps the events of a transaction in a compact form rather than as one object per event.
+The transactions themselves, and the fields that the connector reads to resolve a <code>ROLLBACK TO SAVEPOINT</code>, together with the SCN and the change time of each event, are held on the heap, in primitive arrays that are indexed by the event&#8217;s position in the transaction.
+These arrays grow by doubling until a growth step reaches <a href="#oracle-property-log-mining-buffer-growth-max"><code>log.mining.buffer.growth.max</code></a> events, and by that many events at a time from then on, so that a very large transaction holds few unused slots.
+The redo SQL and the remaining values of consecutive events are written into shared chunks of <a href="#oracle-property-log-mining-buffer-chunk-size"><code>log.mining.buffer.chunk.size</code></a> bytes.
+When <a href="#oracle-property-log-mining-buffer-compression"><code>log.mining.buffer.compression</code></a> is <code>lz4</code>, the connector compresses a chunk with LZ4 as soon as it is full, and decompresses it when the transaction commits.
+The LZ4 library is provided by the Kafka clients; if it cannot be loaded, the connector logs a warning and stores the chunks uncompressed.
+The most recent chunk of each transaction stays on the heap, and the buffer type determines where the full chunks are stored.</p>
+</div>
+<div class="paragraph">
 <p>You can configure the buffering mechanism that the connector uses by setting the property <a href="#oracle-property-log-mining-buffer-type"><code>log.mining.buffer.type</code></a>.</p>
 </div>
 <div class="sect3">
@@ -4107,7 +4116,8 @@ The connector drops change events that are discarded by a rollback.</p>
 <p>The heap buffer stores in-progress transaction data in the JVM process memory, making it suitable for environments where transactions are short-lived and transaction volume is moderate.
 The default buffer type is configured using <code>memory</code>.
 Under the default <code>memory</code> setting, the connector uses the heap memory of the JVM process to allocate and manage buffered event records.
-If you use the <code>memory</code> buffer setting, be sure that the amount of memory that you allocate to the Java process can accommodate long-running and large transactions in your environment.</p>
+If you use the <code>memory</code> buffer setting, be sure that the amount of memory that you allocate to the Java process can accommodate long-running and large transactions in your environment.
+With the <code>memory</code> buffer type, the full chunks of the buffered transactions are kept on the heap as well.</p>
 </div>
 <div class="paragraph">
 <p>When you set <a href="#oracle-property-log-mining-buffer-deferred-transaction-start"><code>log.mining.buffer.deferred.transaction.start</code></a> to <code>true</code>, the connector retains lightweight metadata for transactions that emit only a <code>START</code> event until a DML event promotes the transaction into the main cache.
@@ -4121,16 +4131,23 @@ To limit how long the connector retains metadata for transactions that never emi
 In order to use Infinispan, the <a href="#oracle-property-log-mining-buffer-type"><code>log.mining.buffer.type</code></a> must be configured using either <code>infinispan_embedded</code> or <code>infinispan_remote</code>.</p>
 </div>
 <div class="paragraph">
-<p>In order to allow flexibility with Infinispan cache configurations, the connector expects a series of cache configuration properties to be supplied when using Infinispan to buffer event data.
+<p>With Infinispan, the connector stores the full chunks of the buffered transactions in the Infinispan <code>events</code> cache.
+Each entry of the <code>events</code> cache is therefore a chunk of up to <a href="#oracle-property-log-mining-buffer-chunk-size"><code>log.mining.buffer.chunk.size</code></a> bytes rather than a single event.
+The connector still keeps the per-event fields described in <a href="#oracle-event-buffering">Event buffering</a>, approximately 67 bytes for each buffered event, and the most recent chunk of each in-progress transaction on the heap.
+Size the heap for the number of events that the connector buffers at once, plus up to <a href="#oracle-property-log-mining-buffer-chunk-size"><code>log.mining.buffer.chunk.size</code></a> bytes for each in-progress transaction.
+If many large transactions are in progress at the same time, you can reduce the heap that their open chunks use by lowering <code>log.mining.buffer.chunk.size</code>.</p>
+</div>
+<div class="paragraph">
+<p>In order to allow flexibility with Infinispan cache configurations, the connector expects the cache configuration to be supplied through connector properties when using Infinispan to buffer event data.
 See the <a href="#oracle-connector-properties">configuration properties</a> in the <code>log.mining.buffer.infinispan.cache</code> namespace.
 The contents of these configuration properties depend on whether the connector is to integrate with a remote Infinispan cluster or to use the embedded engine.</p>
 </div>
 <div class="paragraph">
-<p>For example, the following illustrates what an embedded configuration would look like for the transaction cache property when using Infinispan in embedded mode:</p>
+<p>For example, the following illustrates what an embedded configuration would look like for the events cache property when using Infinispan in embedded mode:</p>
 </div>
 <div class="listingblock">
 <div class="content">
-<pre class="highlightjs highlight"><code class="language-xml hljs" data-lang="xml">&lt;local-cache name="transactions"&gt;
+<pre class="highlightjs highlight"><code class="language-xml hljs" data-lang="xml">&lt;local-cache name="events"&gt;
   &lt;persistence passivation="false"&gt;
     &lt;file-store read-only="false" preload="false" shared="false"&gt;
       &lt;data path="./data"/&gt;
@@ -4145,7 +4162,7 @@ The contents of these configuration properties depend on whether the connector i
 The connector does not reuse the buffer across restarts.
 When it starts, it clears whatever a previous run left in the caches, and mines the in-progress transactions again from its offsets.
 Which rows the buffer stores depends on the connector configuration, for example the table include list, so a buffer written by a previous run cannot be safely reused.
-For this reason, the connector turns off <code>preload</code> for the embedded caches, since preloading would only read entries that are about to be removed.
+In embedded mode, the connector therefore purges each persistent store when the cache starts, and does not preload it, regardless of the <code>preload</code> setting.
 Additionally, the location where the cache is kept is defined by the <code>path</code> attribute and this should be a shared location accessible all possible runtime environments.</p>
 </div>
 <div class="admonitionblock important">
@@ -4156,16 +4173,15 @@ Additionally, the location where the cache is kept is defined by the <code>path<
 </td>
 <td class="content">
 <div class="paragraph">
-<p>The Debezium Infinispan buffer implementation requires that you configure a set of distinct cache configurations, each identified by a Debezium-defined cache name.
-You must configure caches for the following identifiers: <code>transactions</code>, <code>events</code>, and <code>processed-transactions</code>.</p>
+<p>The Debezium Infinispan buffer implementation requires that you configure a cache identified by a Debezium-defined cache name.
+You must configure a cache for the identifier <code>events</code>.</p>
 </div>
 <div class="paragraph">
-<p>Each cache name is a hardcoded identifier that you specify in the XML of a Debezium Oracle connector configuration property in the <code>log.mining.buffer.infinispan.cache</code> namespace.
-For example, the property <code>log.mining.buffer.infinispan.cache.transactions</code> contains the XML configuration for the cache that must include <code>name="transactions"</code> in its XML definition.</p>
+<p>The cache name is a hardcoded identifier that you specify in the XML of a Debezium Oracle connector configuration property in the <code>log.mining.buffer.infinispan.cache</code> namespace.
+For example, the property <code>log.mining.buffer.infinispan.cache.events</code> contains the XML configuration for the cache that must include <code>name="events"</code> in its XML definition.</p>
 </div>
 <div class="paragraph">
-<p>The XML <code>name</code> attribute in each cache configuration must match the required Debezium cache identifier exactly.
-Aside from the cache name, depending on your performance requirements, you can either configure all caches to use the same configuration, or adjust the configuration of each cache independently.</p>
+<p>The XML <code>name</code> attribute in the cache configuration must match the required Debezium cache identifier exactly.</p>
 </div>
 </td>
 </tr>
@@ -4190,7 +4206,7 @@ Aside from the cache name, depending on your performance requirements, you can e
 </div>
 <div class="listingblock">
 <div class="content">
-<pre class="highlightjs highlight"><code class="language-xml hljs" data-lang="xml">&lt;distributed-cache name="transactions" statistics="true"&gt;
+<pre class="highlightjs highlight"><code class="language-xml hljs" data-lang="xml">&lt;distributed-cache name="events" statistics="true"&gt;
   &lt;encoding media-type="application/x-protostream" /&gt;
   &lt;persistence passivation="false"&gt;
    &lt;file-store read-only="false" preload="true" shared="false"&gt;
@@ -4207,7 +4223,7 @@ Aside from the cache name, depending on your performance requirements, you can e
 <div class="paragraph">
 <p>However, there are a few differences with noting.
 First, the cache is defined as a distributed cache rather than a local-cache.
-Secondly, the cache is defined to use the <code>application/x-protostream</code> encoding, which is required for all Debezium caches.
+Secondly, the cache is defined to use the <code>application/x-protostream</code> encoding, which is the encoding that the connector&#8217;s Hot Rod client uses by default.
 And lastly, no <code>path</code> attribute is necessary on the file store definition since the Infinispan cluster will handle this automatically.</p>
 </div>
 <div class="admonitionblock important">
@@ -4224,6 +4240,10 @@ Because the connector clears the buffer when it starts, a format change does not
 <div class="paragraph">
 <p>Additionally, when removing a Debezium Oracle connector that uses the Infinispan buffer, the persisted cache files are not removed from disk automatically.
 A connector that is deployed with the same buffer location clears them when it starts.</p>
+</div>
+<div class="paragraph">
+<p>Earlier versions also required the <code>transactions</code> and <code>processed-transactions</code> caches.
+The connector no longer uses them, so existing <code>transactions</code> and <code>processed-transactions</code> caches, and their persisted files, can be removed.</p>
 </div>
 </td>
 </tr>
@@ -4255,6 +4275,14 @@ Any connector property that is prefixed with <code>log.mining.buffer.infinispan.
 To enable the connector to use Ehcache, set the value of the <code>log.mining.buffer.type</code> to <code>ehcache</code>.</p>
 </div>
 <div class="paragraph">
+<p>With Ehcache, the connector stores the full chunks of the buffered transactions in the Ehcache <code>events</code> cache.
+Each entry of the <code>events</code> cache is therefore a chunk of up to <a href="#oracle-property-log-mining-buffer-chunk-size"><code>log.mining.buffer.chunk.size</code></a> bytes rather than a single event, which you should take into account when you size the cache by entries.
+The connector still keeps the per-event fields described in <a href="#oracle-event-buffering">Event buffering</a>, approximately 67 bytes for each buffered event, and the most recent chunk of each in-progress transaction on the heap.
+Size the heap for the number of events that the connector buffers at once, plus up to <a href="#oracle-property-log-mining-buffer-chunk-size"><code>log.mining.buffer.chunk.size</code></a> bytes for each in-progress transaction.
+If many large transactions are in progress at the same time, you can reduce the heap that their open chunks use by lowering <code>log.mining.buffer.chunk.size</code>.
+When the connector starts, it removes any data that a persistent cache still holds from a previous run.</p>
+</div>
+<div class="paragraph">
 <p>You can customize the Ehcache configuration through a set of cache configuration properties.
 For details about the available properties, see the <a href="#oracle-connector-properties">configuration properties</a> in the <code>log.mining.buffer.ehcache</code> namespace.</p>
 </div>
@@ -4280,7 +4308,7 @@ The following example shows a possible Ehcache configuration:</p>
 </div>
 </div>
 <div class="paragraph">
-<p>The following example shows an Ehcache configuration that includes both a global setting and specific settings for the <code>transactions</code>, <code>processedtransactions</code>, and <code>events</code> caches.</p>
+<p>The following example shows an Ehcache configuration that includes both a global setting and specific settings for the <code>events</code> cache.</p>
 </div>
 <div class="listingblock">
 <div class="title">Example configuration</div>
@@ -4288,8 +4316,6 @@ The following example shows a possible Ehcache configuration:</p>
 <pre class="highlightjs highlight"><code class="language-json hljs" data-lang="json">{
   "log.mining.buffer.type": "ehcache",
   "log.mining.buffer.ehcache.global.config": "&lt;persistence directory=\"./data\"/&gt;",
-  "log.mining.buffer.ehcache.transactions.config": "&lt;resources&gt;&lt;heap unit=\"entries\"&gt;512&lt;/entries&gt;&lt;disk unit=\"B\"&gt;1024000000&lt;/disk&gt;&lt;/resources&gt;",
-  "log.mining.buffer.ehcache.processedtransactions.config": "&lt;resources&gt;&lt;heap unit=\"entries\"&gt;512&lt;/entries&gt;&lt;disk unit=\"B\"&gt;1024000000&lt;/disk&gt;&lt;/resources&gt;",
   "log.mining.buffer.ehcache.events.config": "&lt;resources&gt;&lt;heap unit=\"entries\"&gt;512&lt;/entries&gt;&lt;disk unit=\"B\"&gt;1024000000&lt;/disk&gt;&lt;/resources&gt;"
 }</code></pre>
 </div>
@@ -10281,7 +10307,61 @@ When disabled, the transaction buffer will not store the information, reducing t
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
 <p>The maximum number of events a transaction is capable of having in the transaction buffer.
 Transactions with event counts that exceed this threshold not be emitted and will be abandoned.
+Changes that a <code>ROLLBACK TO SAVEPOINT</code> undoes count toward the threshold, because they are only left out when the transaction commits.
 The default behavior is there is no transaction event threshold.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="oracle-property-log-mining-buffer-chunk-size"></a><a href="#oracle-property-log-mining-buffer-chunk-size"><code>log.mining.buffer.chunk.size</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>65536</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>The size in bytes of the chunks in which the transaction buffer stores the redo SQL and other values of the consecutive events of a transaction.
+A full chunk is compressed as <a href="#oracle-property-log-mining-buffer-compression"><code>log.mining.buffer.compression</code></a> specifies, and stored on the heap for the <code>memory</code> buffer type, or in the <code>events</code> cache for the Ehcache and Infinispan buffer types.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="oracle-property-log-mining-buffer-compression"></a><a href="#oracle-property-log-mining-buffer-compression"><code>log.mining.buffer.compression</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>lz4</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>Specifies how the transaction buffer compresses a payload chunk once it is full.
+Compression reduces the space that the redo SQL of a transaction occupies, on the heap or in the <code>events</code> cache, at the cost of compressing each chunk while mining and decompressing it when the transaction commits.
+Specify one of the following values:</p>
+</div>
+<div class="dlist">
+<dl>
+<dt class="hdlist1"><code>lz4</code></dt>
+<dd>
+<p>The connector compresses each full chunk with LZ4.</p>
+</dd>
+<dt class="hdlist1"><code>none</code></dt>
+<dd>
+<p>The connector does not compress chunks.
+Use this value where space is plentiful or the stored data does not compress well.</p>
+</dd>
+</dl>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="oracle-property-log-mining-buffer-growth-max"></a><a href="#oracle-property-log-mining-buffer-growth-max"><code>log.mining.buffer.growth.max</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>65536</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>The most event slots by which the transaction buffer grows the per-event arrays of a transaction at a time.
+The arrays double until a growth step reaches this value, and grow by this value from then on, which bounds the unused slots of a large transaction.
+Every buffer type keeps these arrays on the heap.
+The connector copies the arrays each time they grow, so a lower value copies the events of a large transaction more often.
+The value must be at least <code>1024</code>.</p>
 </div></div></td>
 </tr>
 <tr>
@@ -10298,18 +10378,6 @@ For more information, see <a href="#oracle-event-buffering-infinispan">Infinispa
 </tr>
 <tr>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p><a id="oracle-property-log-mining-buffer-infinispan-cache-transactions"></a><a href="#oracle-property-log-mining-buffer-infinispan-cache-transactions"><code>log.mining.buffer.infinispan.cache.transactions</code></a></p>
-</div></div></td>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>No default</p>
-</div></div></td>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>The XML configuration for the Infinispan transaction cache.
-For more information, see <a href="#oracle-event-buffering-infinispan">Infinispan event buffering</a>.</p>
-</div></div></td>
-</tr>
-<tr>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
 <p><a id="oracle-property-log-mining-buffer-infinispan-cache-events"></a><a href="#oracle-property-log-mining-buffer-infinispan-cache-events"><code>log.mining.buffer.infinispan.cache.events</code></a></p>
 </div></div></td>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
@@ -10317,18 +10385,7 @@ For more information, see <a href="#oracle-event-buffering-infinispan">Infinispa
 </div></div></td>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
 <p>The XML configuration for the Infinispan events cache.
-For more information, see <a href="#oracle-event-buffering-infinispan">Infinispan event buffering</a>.</p>
-</div></div></td>
-</tr>
-<tr>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p><a id="oracle-property-log-mining-buffer-infinispan-cache-processed-transactions"></a><a href="#oracle-property-log-mining-buffer-infinispan-cache-processed-transactions"><code>log.mining.buffer.infinispan.cache.processed_transactions</code></a></p>
-</div></div></td>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>No default</p>
-</div></div></td>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>The XML configuration for the Infinispan processed transactions cache.
+Each entry of this cache is a chunk of the redo SQL and other values of consecutive events of a transaction.
 For more information, see <a href="#oracle-event-buffering-infinispan">Infinispan event buffering</a>.</p>
 </div></div></td>
 </tr>
@@ -10346,30 +10403,6 @@ For more information, see <a href="#oracle-event-buffering-ehcache">Ehcache even
 </tr>
 <tr>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p><a id="oracle-property-log-mining-buffer-ehcache-transactions-config"></a><a href="#oracle-property-log-mining-buffer-ehcache-transactions-config"><code>log.mining.buffer.ehcache.transactions.config</code></a></p>
-</div></div></td>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>No default</p>
-</div></div></td>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>The XML configuration for the Ehcache transactions configuration.
-For more information, see <a href="#oracle-event-buffering-ehcache">Ehcache event buffering</a>.</p>
-</div></div></td>
-</tr>
-<tr>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p><a id="oracle-property-log-mining-buffer-ehcache-processedtransactions-config"></a><a href="#oracle-property-log-mining-buffer-ehcache-processedtransactions-config"><code>log.mining.buffer.ehcache.processedtransactions.config</code></a></p>
-</div></div></td>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>No default</p>
-</div></div></td>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>The XML configuration for the Ehcache processed/emitted transactions configuration.
-For more information, see <a href="#oracle-event-buffering-ehcache">Ehcache event buffering</a>.</p>
-</div></div></td>
-</tr>
-<tr>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
 <p><a id="oracle-property-log-mining-buffer-ehcache-events-config"></a><a href="#oracle-property-log-mining-buffer-ehcache-events-config"><code>log.mining.buffer.ehcache.events.config</code></a></p>
 </div></div></td>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
@@ -10377,6 +10410,7 @@ For more information, see <a href="#oracle-event-buffering-ehcache">Ehcache even
 </div></div></td>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
 <p>The XML configuration for the Ehcache events configuration.
+Each entry of this cache is a chunk of the redo SQL and other values of consecutive events of a transaction.
 For more information, see <a href="#oracle-event-buffering-ehcache">Ehcache event buffering</a>.</p>
 </div></div></td>
 </tr>
@@ -12942,7 +12976,8 @@ For more information, see <a href="#oracle-property-log-mining-transaction-reten
 <p><code>long</code></p>
 </div></div></td>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>The number of events in the transaction buffer.</p>
+<p>The number of events in the transaction buffer.
+This includes changes that a <code>ROLLBACK TO SAVEPOINT</code> undid, because the connector leaves them out only when the transaction commits.</p>
 </div></div></td>
 </tr>
 <tr>
@@ -14955,7 +14990,7 @@ The XStream outbound server is a container root database (<code>CDB$ROOT</code>)
 
 <div id="toc-rightbar"></div>    <footer class="footer">
         <div class="wrapper">
-            <div class="copyright">Copyright &copy; 2026 Debezium Community (Rev: <span class="truncated"><a href="https://github.com/debezium/debezium/commit/34ee4d674eea9ac8c5c1104fa1b0dca63130d144">34ee4d67</a></span>)
+            <div class="copyright">Copyright &copy; 2026 Debezium Community (Rev: <span class="truncated"><a href="https://github.com/debezium/debezium/commit/c9be6691698dcad3580abe5246e0e50749a53b47">c9be6691</a></span>)
             
         </div>
     </footer>
