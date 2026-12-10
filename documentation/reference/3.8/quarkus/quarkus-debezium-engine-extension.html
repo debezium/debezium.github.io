@@ -671,6 +671,9 @@
   <li class="nav-item" data-depth="2">
     <a class="nav-link" href="../ai/docling.html">Docling Transformation</a>
   </li>
+  <li class="nav-item" data-depth="2">
+    <a class="nav-link" href="../ai/decision.html">Decision Transformation</a>
+  </li>
 </ul>
   </li>
   <li class="nav-item" data-depth="1">
@@ -897,8 +900,10 @@
 <li><a href="#_lifecycle_events">Lifecycle events</a></li>
 <li><a href="#_heartbeat_events">Heartbeat events</a></li>
 <li><a href="#_notification_events">Notification events</a></li>
+<li><a href="#_schema_change_events">Schema Change events</a></li>
 <li><a href="#_data_type_converter">Data Type Converter</a></li>
 <li><a href="#_post_processors">Post Processors</a></li>
+<li><a href="#_shutdown_methods">Shutdown Methods</a></li>
 <li><a href="#_devservice_support">DevService Support</a></li>
 </ul>
 </div>
@@ -959,6 +964,9 @@
 </li>
 <li>
 <p>Debezium Post Processors</p>
+</li>
+<li>
+<p>Debezium Schema Change events</p>
 </li>
 </ul>
 </div>
@@ -1128,7 +1136,7 @@ public class ProductHandler {
 
 
     @Capturing
-    public void capture(CapturingEvent&lt;SourceRecord&gt; record) {
+    public void capture(CapturingEvent&lt;SourceRecord, SourceRecord&gt; record) {
         // process your events
     }
 
@@ -1136,12 +1144,12 @@ public class ProductHandler {
 </div>
 </div>
 <div class="paragraph">
-<p>The <code>CapturingEvent&lt;T&gt;</code> contains information related to the kind of database operation:</p>
+<p>The <code>CapturingEvent&lt;K,T&gt;</code> contains information related to the kind of database operation:</p>
 </div>
 <div class="listingblock">
 <div class="content">
 <pre class="highlightjs highlight"><code class="language-java hljs" data-lang="java">    @Capturing
-    public void capture(CapturingEvent&lt;SourceRecord&gt; record) {
+    public void capture(CapturingEvent&lt;SourceRecord, SourceRecord&gt; record) {
         switch (record) {
             case Create&lt;SourceRecord&gt; event -&gt; {}
             case Delete&lt;SourceRecord&gt; event -&gt; {}
@@ -1163,7 +1171,7 @@ public class ProductHandler {
 <div class="listingblock">
 <div class="content">
 <pre class="highlightjs highlight"><code class="language-java hljs" data-lang="java">    @Capturing(destination = "native.inventory.products")
-    public void capture(CapturingEvent&lt;SourceRecord&gt; record) {
+    public void capture(CapturingEvent&lt;SourceRecord, SourceRecord&gt; record) {
         // process your event
     }</code></pre>
 </div>
@@ -1350,7 +1358,7 @@ public class ProductHandler {
 
 
     @Capturing(destination = "native.inventory.products")
-    public void capture(CapturingEvent&lt;Product&gt; record) {
+    public void capture(CapturingEvent&lt;String, Product&gt; record) {
         // process your events
     }
 
@@ -1573,6 +1581,100 @@ public class NotificationListener {
 </div>
 </div>
 <div class="sect1">
+<h2 id="_schema_change_events"><a class="anchor" href="#_schema_change_events"></a>Schema Change events</h2>
+<div class="sectionbody">
+<div class="paragraph">
+<p>Connectors that support the <code>include.schema.changes</code> option emit a schema change event every time the structure of a captured table changes.
+The <code>@CapturingSchemaChange</code> annotation delivers these events to a method.
+The method is declared in a CDI bean. It must not be <code>static</code> or <code>private</code>, it must return <code>void</code>, and it takes a single <code>io.debezium.runtime.SchemaChange</code> parameter:</p>
+</div>
+<div class="listingblock">
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-java hljs" data-lang="java">import io.debezium.runtime.CapturingSchemaChange;
+import io.debezium.runtime.SchemaChange;
+import jakarta.enterprise.context.ApplicationScoped;
+
+@ApplicationScoped
+public class SchemaChangeListener {
+
+    @CapturingSchemaChange
+    public void onSchemaChange(SchemaChange change) {
+        // apply your logic
+    }
+}</code></pre>
+</div>
+</div>
+<div class="paragraph">
+<p><code>SchemaChange</code> gives access to the following information:</p>
+</div>
+<div class="ulist">
+<ul>
+<li>
+<p><code>engine()</code>: the engine that emitted the event</p>
+</li>
+<li>
+<p><code>destination()</code>: the destination of the event</p>
+</li>
+<li>
+<p><code>database()</code> and <code>schema()</code>: the database and the schema that contain the change, <code>null</code> when the connector does not report them</p>
+</li>
+<li>
+<p><code>ddl()</code>: the DDL statements that caused the change, <code>null</code> when the connector does not report them</p>
+</li>
+<li>
+<p><code>timestamp()</code>: the time at which the connector processed the change</p>
+</li>
+<li>
+<p><code>source()</code>: the source metadata of the event</p>
+</li>
+<li>
+<p><code>tableChanges()</code>: the structure of the tables affected by the change</p>
+</li>
+<li>
+<p><code>record()</code>: the original <code>SourceRecord</code> emitted by the connector</p>
+</li>
+</ul>
+</div>
+<div class="paragraph">
+<p>When an engine has at least one <code>@CapturingSchemaChange</code> method, its schema change events are no longer delivered to the <code>@Capturing</code> methods.
+Without such a method nothing changes: the schema change events reach the <code>@Capturing</code> methods like any other event.</p>
+</div>
+<div class="paragraph">
+<p>The method is called in the position that the schema change has in the stream.
+The events that precede the schema change have already been delivered to the <code>@Capturing</code> methods, and the events that follow it have not.
+The method runs on the thread that delivers the events, so keep it fast.
+If the method throws an exception, the engine fails and reports an unsuccessful <code>DebeziumCompletionEvent</code>.</p>
+</div>
+<div class="paragraph">
+<p>Several methods can be declared for the same engine. Each one receives every schema change, in no guaranteed order.
+To receive the schema changes of another engine, set the <code>engine</code> attribute:</p>
+</div>
+<div class="listingblock">
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-java hljs" data-lang="java">@CapturingSchemaChange(engine = "alternative")
+public void onSchemaChange(SchemaChange change) {
+    // apply your logic
+}</code></pre>
+</div>
+</div>
+<div class="admonitionblock note">
+<table>
+<tr>
+<td class="icon">
+<i class="fa icon-note" title="Note"></i>
+</td>
+<td class="content">
+<div class="paragraph">
+<p>This annotation is incubating, so its API can change in future releases.
+The method is never called when <code>include.schema.changes</code> is disabled, or when the connector does not emit schema change events.</p>
+</div>
+</td>
+</tr>
+</table>
+</div>
+</div>
+</div>
+<div class="sect1">
 <h2 id="_data_type_converter"><a class="anchor" href="#_data_type_converter"></a>Data Type Converter</h2>
 <div class="sectionbody">
 <div class="paragraph">
@@ -1663,6 +1765,72 @@ public class PostProcessorHandler {
 </div>
 </div>
 <div class="sect1">
+<h2 id="_shutdown_methods"><a class="anchor" href="#_shutdown_methods"></a>Shutdown Methods</h2>
+<div class="sectionbody">
+<div class="paragraph">
+<p>The <code>@ShutdownCondition</code> annotation stops the Debezium engine when a method returns <code>true</code> for a record.
+The method is declared in a CDI bean. It must not be <code>static</code> or <code>private</code>, it must return <code>boolean</code>, and it takes a single <code>org.apache.kafka.connect.source.SourceRecord</code> parameter:</p>
+</div>
+<div class="listingblock">
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-java hljs" data-lang="java">import io.debezium.runtime.ShutdownCondition;
+import io.debezium.runtime.ShutdownCondition.Phase;
+import jakarta.enterprise.context.ApplicationScoped;
+import org.apache.kafka.connect.source.SourceRecord;
+
+@ApplicationScoped
+public class StopAfterFirstOrder {
+
+    @ShutdownCondition(Phase.AFTER)
+    public boolean stopAfterFirstOrder(SourceRecord record) {
+        return "native.inventory.orders".equals(record.topic());
+    }
+}</code></pre>
+</div>
+</div>
+<div class="paragraph">
+<p>The <code>Phase</code> value sets when the method is evaluated, relative to the consumer:</p>
+</div>
+<div class="ulist">
+<ul>
+<li>
+<p><code>Phase.BEFORE</code>: every record of a batch is evaluated before the batch is handed to the consumer. When the method returns <code>true</code>, the engine stops and the consumer does not receive that batch.</p>
+</li>
+<li>
+<p><code>Phase.AFTER</code>: every record of a batch is evaluated after the consumer has handled the batch. The consumer receives the whole batch. When the method returns <code>true</code>, the engine stops after that batch.</p>
+</li>
+</ul>
+</div>
+<div class="paragraph">
+<p>The method runs on the Debezium processing threads, so keep it fast.
+It can be called concurrently, by the tasks of an engine and by several engines, so it must be thread-safe.
+If the method throws an exception, the engine fails and reports an unsuccessful <code>DebeziumCompletionEvent</code>.
+The engine stops on the first match. After that, the method is no longer called, also for the records that follow the match in the same batch.</p>
+</div>
+<div class="paragraph">
+<p>Only one method per phase is allowed. The build fails when more than one method uses the same phase.</p>
+</div>
+<div class="paragraph">
+<p>The method always receives the <code>SourceRecord</code>, even when the records are converted with a custom serialization.</p>
+</div>
+<div class="admonitionblock note">
+<table>
+<tr>
+<td class="icon">
+<i class="fa icon-note" title="Note"></i>
+</td>
+<td class="content">
+<div class="paragraph">
+<p>This annotation is incubating, so its API can change in future releases.
+The shutdown is not scoped to an engine yet. It applies to every engine of the application.</p>
+</div>
+</td>
+</tr>
+</table>
+</div>
+</div>
+</div>
+<div class="sect1">
 <h2 id="_devservice_support"><a class="anchor" href="#_devservice_support"></a>DevService Support</h2>
 <div class="sectionbody">
 <div class="paragraph">
@@ -1694,7 +1862,7 @@ The Extension is already equipped with a dev service with an image configured fo
 
 <div id="toc-rightbar"></div>    <footer class="footer">
         <div class="wrapper">
-            <div class="copyright">Copyright &copy; 2026 Debezium Community (Rev: <span class="truncated"><a href="https://github.com/debezium/debezium/commit/ff4772a6117919b722e074af89b6c118a9d5951f">ff4772a6</a></span>)
+            <div class="copyright">Copyright &copy; 2026 Debezium Community (Rev: <span class="truncated"><a href="https://github.com/debezium/debezium/commit/121123d27b4a9897ef6b853ceeaecfc2455e6289">121123d2</a></span>)
             
         </div>
     </footer>

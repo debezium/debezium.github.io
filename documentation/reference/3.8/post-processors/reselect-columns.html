@@ -672,6 +672,9 @@
   <li class="nav-item" data-depth="2">
     <a class="nav-link" href="../ai/docling.html">Docling Transformation</a>
   </li>
+  <li class="nav-item" data-depth="2">
+    <a class="nav-link" href="../ai/decision.html">Decision Transformation</a>
+  </li>
 </ul>
   </li>
   <li class="nav-item" data-depth="1">
@@ -1057,7 +1060,7 @@ This bound guards against wide tables (for example, tables with 500-1000 columns
 <h3 id="value-caching-rocksdb"><a class="anchor" href="#value-caching-rocksdb"></a>RocksDB cache</h3>
 <div class="paragraph">
 <p>The <code>io.debezium.storage.rocksdb.reselect.RocksDbReselectColumnCache</code> implementation persists cached values to disk in an embedded RocksDB database.
-Cached values persist after you a connector restarts, so columns that would otherwise need to be reselected continue to be served from the cache after a restart.
+Cached values persist after a connector restarts, so columns that would otherwise need to be reselected continue to be served from the cache after a restart.
 Entries remain correct across restarts because the post processor refreshes the cache whenever a column arrives with a real value.</p>
 </div>
 <div class="paragraph">
@@ -1067,6 +1070,9 @@ Entries remain correct across restarts because the post processor refreshes the 
 <p>Storage is permanent by default: no time-to-live is applied, and the database directory is retained when the connector stops.
 If you specify a positive <code>reselect.cache.ttl.ms</code> value, expired entries are treated as cache misses and removed when they are read.
 RocksDB reclaims expired entries from disk during compaction.
+In RocksDB, compaction runs only in response to specific triggers, such as a configured level size or file count.
+As a result, in a database that experiences infrequent writes, expired entries in large caches, such as caches that store LOB values, can remain on disk for extended periods.
+To reclaim that space sooner, set <a href="#reselect-columns-post-processor-property-reselect-cache-rocksdb-periodic-compaction-seconds"><code>reselect.cache.rocksdb.periodic.compaction.seconds</code></a>.
 A time-to-live is recommended for schemas that change frequently, because entries written under a previous key schema are never overwritten and would otherwise remain on disk indefinitely.</p>
 </div>
 <div class="admonitionblock note">
@@ -1171,6 +1177,42 @@ This property is required.</p>
 </div>
 <div class="paragraph">
 <p>Note that this is the same property that the in-memory cache uses, but with a different default: persistent storage is permanent unless a time-to-live is explicitly configured.</p>
+</div>
+<div class="paragraph">
+<p>For information about how to configure the post processor to reclaim expired RocksDB entries from disk, see <a href="#reselect-columns-post-processor-property-reselect-cache-rocksdb-periodic-compaction-seconds"><code>reselect.cache.rocksdb.periodic.compaction.seconds</code></a>.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="reselect-columns-post-processor-property-reselect-cache-rocksdb-periodic-compaction-seconds"></a><a href="#reselect-columns-post-processor-property-reselect-cache-rocksdb-periodic-compaction-seconds"><code>post.processors.reselect.cache.rocksdb.periodic.compaction.seconds</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>No default</p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>Specifies the age, in seconds, after which RocksDB schedules a sorted string table (SST) file for compaction, even when no other conditions would trigger a compaction.
+The value is passed to the RocksDB <code>periodic_compaction_seconds</code> option.
+Set the value to a positive integer or to <code>0</code> to disable periodic compaction.</p>
+</div>
+<div class="paragraph">
+<p>Use this property together with <a href="#reselect-columns-post-processor-property-reselect-cache-rocksdb-ttl-ms"><code>post.processors.reselect.cache.ttl.ms</code></a>, which determines when an entry expires.
+RocksDB removes an expired entry from disk only when it compacts the file that contains the entry, so this property determines how long expired entries can remain on disk when no other activity triggers a compaction.
+If you do not set <code>post.processors.reselect.cache.ttl.ms</code>, entries do not expire, and compaction reclaims space only from deleted or overwritten entries.</p>
+</div>
+<div class="paragraph">
+<p>If you do not set this property, RocksDB applies its own default.
+When <code>post.processors.reselect.cache.ttl.ms</code> is set to a positive value, the default periodic compaction interval is 2592000 seconds (30 days).
+To reclaim disk space for expired entries sooner, set this property to a value lower than <code>2592000</code>.
+A value much lower than the value set for <code>post.processors.reselect.cache.ttl.ms</code> provides little benefit, because compaction can remove only entries that are already expired.
+More frequent compaction increases background disk I/O, especially for large caches that store LOB values.</p>
+</div>
+<div class="paragraph">
+<p>Use this property in combination with <a href="#reselect-columns-post-processor-property-reselect-cache-rocksdb-ttl-ms"><code>reselect.cache.ttl.ms</code></a>, which determines when an entry expires.
+If you do not set the <code>reselect.cache.ttl.ms</code> property, entries do not expire, and compaction reclaims space only from deleted or overwritten entries.</p>
+</div>
+<div class="paragraph">
+<p>If you disable periodic compaction while a time-to-live is configured, expired entries remain on disk indefinitely.
+RocksDB compacts files mainly in response to new write activity, so files that hold older entries might not be rewritten if the cache receives few writes.</p>
 </div></div></td>
 </tr>
 </tbody>
@@ -1265,6 +1307,10 @@ Use the following format to specify column names:</p>
 <p><code><em>&lt;schema&gt;</em>.<em>&lt;table&gt;</em>:<em>&lt;column&gt;</em></code></p>
 </div>
 <div class="paragraph">
+<p>Specify the column names as they are defined in the source database, not as they appear in change events after the connector applies the <code>field.name.adjustment.mode</code> setting.
+For example, to reselect a column named <code>DOC$</code> that the connector emits as the field <code>DOC_</code>, specify <code>DOC\$</code>, escaping the <code>$</code> because each entry is a regular expression.</p>
+</div>
+<div class="paragraph">
 <p>Do not set this property if you set the <code>post.processors.reselect.columns.exclude.list</code> property.</p>
 </div></div></td>
 </tr>
@@ -1281,6 +1327,9 @@ Use the following format to specify column names:</p>
 </div>
 <div class="paragraph">
 <p><code><em>&lt;schema&gt;</em>.<em>&lt;table&gt;</em>:<em>&lt;column&gt;</em></code></p>
+</div>
+<div class="paragraph">
+<p>As with the include list, specify the column names as they are defined in the source database, not as adjusted field names.</p>
 </div>
 <div class="paragraph">
 <p>Do not set this property if you set the <code>post.processors.reselect.columns.include.list</code> property.</p>
@@ -1385,7 +1434,7 @@ Applies only when <code>reselect.cache.enabled</code> is <code>true</code>.</p>
 
 <div id="toc-rightbar"></div>    <footer class="footer">
         <div class="wrapper">
-            <div class="copyright">Copyright &copy; 2026 Debezium Community (Rev: <span class="truncated"><a href="https://github.com/debezium/debezium/commit/ff4772a6117919b722e074af89b6c118a9d5951f">ff4772a6</a></span>)
+            <div class="copyright">Copyright &copy; 2026 Debezium Community (Rev: <span class="truncated"><a href="https://github.com/debezium/debezium/commit/121123d27b4a9897ef6b853ceeaecfc2455e6289">121123d2</a></span>)
             
         </div>
     </footer>

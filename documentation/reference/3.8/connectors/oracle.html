@@ -672,6 +672,9 @@
   <li class="nav-item" data-depth="2">
     <a class="nav-link" href="../ai/docling.html">Docling Transformation</a>
   </li>
+  <li class="nav-item" data-depth="2">
+    <a class="nav-link" href="../ai/decision.html">Decision Transformation</a>
+  </li>
 </ul>
   </li>
   <li class="nav-item" data-depth="1">
@@ -926,6 +929,7 @@
 <li><a href="#debezium-oracle-connector-custom-converters-number-to-boolean"><code>NUMBER(1)</code> to Boolean</a></li>
 <li><a href="#debezium-oracle-connector-custom-converters-number-to-zero-scale"><code>NUMBER</code> To Zero Scale</a></li>
 <li><a href="#debezium-oracle-connector-custom-converters-raw-to-string"><code>RAW</code> to String</a></li>
+<li><a href="#debezium-oracle-connector-custom-converters-zero-date-fallback">Zero date fallback</a></li>
 </ul>
 </li>
 <li><a href="#setting-up-oracle">Setting up Oracle</a>
@@ -1059,6 +1063,10 @@ For large transactions, this can easily exceed the database’s available PGA me
 <div class="paragraph">
 <p>This mode is recommended only if you can guarantee that all transactions fit within the database’s PGA memory space.
 Otherwise, use the uncommitted changes mode.</p>
+</div>
+<div class="paragraph">
+<p>If a mining pass fails because a redo log changed after the connector collected it (<code>ORA-00308</code>, <code>ORA-00310</code> or <code>ORA-01368</code>), the connector reads the same range again in a new LogMiner session.
+For what the connector does when consecutive mining passes fail this way, see <a href="#oracle-event-buffering">Event buffering</a>.</p>
 </div>
 <div class="paragraph">
 <p>Enable this mode by setting the <a href="#oracle-property-database-connection-adapter"><code>database.connection.adapter</code></a> property to <code>logminer_unbuffered</code>.</p>
@@ -2174,7 +2182,7 @@ The following list describes the parameters in the preceding example:</p>
 </dd>
 <dt class="hdlist1"><code>data</code></dt>
 <dd>
-<p>The the <code>data</code> field of a signal contains the following fields:</p>
+<p>The <code>data</code> field of a signal contains the following fields:</p>
 <div class="dlist">
 <dl>
 <dt class="hdlist1"><code>data-collections</code></dt>
@@ -3419,7 +3427,7 @@ The message contains a logical representation of the table schema.</p>
   },
   "payload": {
     "source": {
-      "version": "3.8.0.Alpha1",
+      "version": "3.8.0.Beta1",
       "connector": "oracle",
       "name": "server1",
       "ts_ms": 1588252618953,
@@ -4095,6 +4103,21 @@ After a change is committed, the connector writes the change event from the buff
 The connector drops change events that are discarded by a rollback.</p>
 </div>
 <div class="paragraph">
+<p>Every buffer type keeps the events of a transaction in a compact form rather than as one object per event.
+The transactions themselves, and the fields that the connector reads to resolve a <code>ROLLBACK TO SAVEPOINT</code>, together with the SCN and the change time of each event, are held on the heap, in primitive arrays that are indexed by the event&#8217;s position in the transaction.
+These arrays grow by doubling until a growth step reaches <a href="#oracle-property-log-mining-buffer-growth-max"><code>log.mining.buffer.growth.max</code></a> events, and by that many events at a time from then on, so that a very large transaction holds few unused slots.
+The redo SQL and the remaining values of consecutive events are written into shared chunks of <a href="#oracle-property-log-mining-buffer-chunk-size"><code>log.mining.buffer.chunk.size</code></a> bytes.
+When <a href="#oracle-property-log-mining-buffer-compression"><code>log.mining.buffer.compression</code></a> is <code>lz4</code>, the connector compresses a chunk with LZ4 as soon as it is full, and decompresses it when the transaction commits.
+The LZ4 library is provided by the Kafka clients; if it cannot be loaded, the connector logs a warning and stores the chunks uncompressed.
+The most recent chunk of each transaction stays on the heap, and the buffer type determines where the full chunks are stored.</p>
+</div>
+<div class="paragraph">
+<p>If a mining pass fails, for example because a redo log changed after the connector collected it (<code>ORA-00308</code>, <code>ORA-00310</code> or <code>ORA-01368</code>), the connector drops from the buffer what that pass added to the transactions that are still in progress, and reads the same range again in a new LogMiner session, so that the buffer never holds a change twice.
+If five consecutive mining passes fail this way without one completing, the connector no longer reads the range again and raises the error.
+The connector treats <code>ORA-00310</code> and <code>ORA-01368</code> as retriable errors and restarts as <a href="#oracle-property-errors-max-retires"><code>errors.max.retries</code></a> specifies.
+After an <code>ORA-00308</code> error, the connector stops.</p>
+</div>
+<div class="paragraph">
 <p>You can configure the buffering mechanism that the connector uses by setting the property <a href="#oracle-property-log-mining-buffer-type"><code>log.mining.buffer.type</code></a>.</p>
 </div>
 <div class="sect3">
@@ -4103,7 +4126,8 @@ The connector drops change events that are discarded by a rollback.</p>
 <p>The heap buffer stores in-progress transaction data in the JVM process memory, making it suitable for environments where transactions are short-lived and transaction volume is moderate.
 The default buffer type is configured using <code>memory</code>.
 Under the default <code>memory</code> setting, the connector uses the heap memory of the JVM process to allocate and manage buffered event records.
-If you use the <code>memory</code> buffer setting, be sure that the amount of memory that you allocate to the Java process can accommodate long-running and large transactions in your environment.</p>
+If you use the <code>memory</code> buffer setting, be sure that the amount of memory that you allocate to the Java process can accommodate long-running and large transactions in your environment.
+With the <code>memory</code> buffer type, the full chunks of the buffered transactions are kept on the heap as well.</p>
 </div>
 <div class="paragraph">
 <p>When you set <a href="#oracle-property-log-mining-buffer-deferred-transaction-start"><code>log.mining.buffer.deferred.transaction.start</code></a> to <code>true</code>, the connector retains lightweight metadata for transactions that emit only a <code>START</code> event until a DML event promotes the transaction into the main cache.
@@ -4117,18 +4141,25 @@ To limit how long the connector retains metadata for transactions that never emi
 In order to use Infinispan, the <a href="#oracle-property-log-mining-buffer-type"><code>log.mining.buffer.type</code></a> must be configured using either <code>infinispan_embedded</code> or <code>infinispan_remote</code>.</p>
 </div>
 <div class="paragraph">
-<p>In order to allow flexibility with Infinispan cache configurations, the connector expects a series of cache configuration properties to be supplied when using Infinispan to buffer event data.
+<p>With Infinispan, the connector stores the full chunks of the buffered transactions in the Infinispan <code>events</code> cache.
+Each entry of the <code>events</code> cache is therefore a chunk of up to <a href="#oracle-property-log-mining-buffer-chunk-size"><code>log.mining.buffer.chunk.size</code></a> bytes rather than a single event.
+The connector still keeps the per-event fields described in <a href="#oracle-event-buffering">Event buffering</a>, approximately 67 bytes for each buffered event, and the most recent chunk of each in-progress transaction on the heap.
+Size the heap for the number of events that the connector buffers at once, plus up to <a href="#oracle-property-log-mining-buffer-chunk-size"><code>log.mining.buffer.chunk.size</code></a> bytes for each in-progress transaction.
+If many large transactions are in progress at the same time, you can reduce the heap that their open chunks use by lowering <code>log.mining.buffer.chunk.size</code>.</p>
+</div>
+<div class="paragraph">
+<p>In order to allow flexibility with Infinispan cache configurations, the connector expects the cache configuration to be supplied through connector properties when using Infinispan to buffer event data.
 See the <a href="#oracle-connector-properties">configuration properties</a> in the <code>log.mining.buffer.infinispan.cache</code> namespace.
 The contents of these configuration properties depend on whether the connector is to integrate with a remote Infinispan cluster or to use the embedded engine.</p>
 </div>
 <div class="paragraph">
-<p>For example, the following illustrates what an embedded configuration would look like for the transaction cache property when using Infinispan in embedded mode:</p>
+<p>For example, the following illustrates what an embedded configuration would look like for the events cache property when using Infinispan in embedded mode:</p>
 </div>
 <div class="listingblock">
 <div class="content">
-<pre class="highlightjs highlight"><code class="language-xml hljs" data-lang="xml">&lt;local-cache name="transactions"&gt;
+<pre class="highlightjs highlight"><code class="language-xml hljs" data-lang="xml">&lt;local-cache name="events"&gt;
   &lt;persistence passivation="false"&gt;
-    &lt;file-store read-only="false" preload="true" shared="false"&gt;
+    &lt;file-store read-only="false" preload="false" shared="false"&gt;
       &lt;data path="./data"/&gt;
       &lt;index path="./index"/&gt;
     &lt;/file-store&gt;
@@ -4138,7 +4169,10 @@ The contents of these configuration properties depend on whether the connector i
 </div>
 <div class="paragraph">
 <p>Looking at the configuration in-depth, the cache is configured to be persistent.
-All caches should be configured this way to avoid loss of transaction events across connector restarts if a transaction is in-progress.
+The connector does not reuse the buffer across restarts.
+When it starts, it clears whatever a previous run left in the caches, and mines the in-progress transactions again from its offsets.
+Which rows the buffer stores depends on the connector configuration, for example the table include list, so a buffer written by a previous run cannot be safely reused.
+In embedded mode, the connector therefore purges each persistent store when the cache starts, and does not preload it, regardless of the <code>preload</code> setting.
 Additionally, the location where the cache is kept is defined by the <code>path</code> attribute and this should be a shared location accessible all possible runtime environments.</p>
 </div>
 <div class="admonitionblock important">
@@ -4149,16 +4183,15 @@ Additionally, the location where the cache is kept is defined by the <code>path<
 </td>
 <td class="content">
 <div class="paragraph">
-<p>The Debezium Infinispan buffer implementation requires that you configure a set of distinct cache configurations, each identified by a Debezium-defined cache name.
-You must configure caches for the following identifiers: <code>transactions</code>, <code>events</code>, <code>processed-transactions</code>, and <code>schema-changes</code>.</p>
+<p>The Debezium Infinispan buffer implementation requires that you configure a cache identified by a Debezium-defined cache name.
+You must configure a cache for the identifier <code>events</code>.</p>
 </div>
 <div class="paragraph">
-<p>Each cache name is a hardcoded identifier that you specify in the XML of a Debezium Oracle connector configuration property in the <code>log.mining.buffer.infinispan.cache</code> namespace.
-For example, the property <code>log.mining.buffer.infinispan.cache.transactions</code> contains the XML configuration for the cache that must include <code>name="transactions"</code> in its XML definition.</p>
+<p>The cache name is a hardcoded identifier that you specify in the XML of a Debezium Oracle connector configuration property in the <code>log.mining.buffer.infinispan.cache</code> namespace.
+For example, the property <code>log.mining.buffer.infinispan.cache.events</code> contains the XML configuration for the cache that must include <code>name="events"</code> in its XML definition.</p>
 </div>
 <div class="paragraph">
-<p>The XML <code>name</code> attribute in each cache configuration must match the required Debezium cache identifier exactly.
-Aside from the cache name, depending on your performance requirements, you can either configure all caches to use the same configuration, or adjust the configuration of each cache independently.</p>
+<p>The XML <code>name</code> attribute in the cache configuration must match the required Debezium cache identifier exactly.</p>
 </div>
 </td>
 </tr>
@@ -4183,7 +4216,7 @@ Aside from the cache name, depending on your performance requirements, you can e
 </div>
 <div class="listingblock">
 <div class="content">
-<pre class="highlightjs highlight"><code class="language-xml hljs" data-lang="xml">&lt;distributed-cache name="transactions" statistics="true"&gt;
+<pre class="highlightjs highlight"><code class="language-xml hljs" data-lang="xml">&lt;distributed-cache name="events" statistics="true"&gt;
   &lt;encoding media-type="application/x-protostream" /&gt;
   &lt;persistence passivation="false"&gt;
    &lt;file-store read-only="false" preload="true" shared="false"&gt;
@@ -4195,13 +4228,12 @@ Aside from the cache name, depending on your performance requirements, you can e
 </div>
 </div>
 <div class="paragraph">
-<p>Just like the embedded local-cache configuration from the previous example, this configuration is also defined to be persistent.
-All caches should be configured this way to avoid loss of transaction events across connector restarts if a transaction is in-progress.</p>
+<p>Just like the embedded local-cache configuration from the previous example, this configuration is also defined to be persistent.</p>
 </div>
 <div class="paragraph">
 <p>However, there are a few differences with noting.
 First, the cache is defined as a distributed cache rather than a local-cache.
-Secondly, the cache is defined to use the <code>application/x-protostream</code> encoding, which is required for all Debezium caches.
+Secondly, the cache is defined to use the <code>application/x-protostream</code> encoding, which is the encoding that the connector&#8217;s Hot Rod client uses by default.
 And lastly, no <code>path</code> attribute is necessary on the file store definition since the Infinispan cluster will handle this automatically.</p>
 </div>
 <div class="admonitionblock important">
@@ -4212,12 +4244,16 @@ And lastly, no <code>path</code> attribute is necessary on the file store defini
 </td>
 <td class="content">
 <div class="paragraph">
-<p>The Infinispan buffer type is considered incubating; the cache formats may change between versions and may require a re-snapshot.
-The migration notes will indicate whether this is needed.</p>
+<p>The Infinispan buffer type is considered incubating; the cache formats may change between versions.
+Because the connector clears the buffer when it starts, a format change does not require any action.</p>
 </div>
 <div class="paragraph">
 <p>Additionally, when removing a Debezium Oracle connector that uses the Infinispan buffer, the persisted cache files are not removed from disk automatically.
-If the same buffer location will be used by a new connector deployment, the files should be removed manually before deploying the new connector.</p>
+A connector that is deployed with the same buffer location clears them when it starts.</p>
+</div>
+<div class="paragraph">
+<p>Earlier versions also required the <code>transactions</code> and <code>processed-transactions</code> caches.
+The connector no longer uses them, so existing <code>transactions</code> and <code>processed-transactions</code> caches, and their persisted files, can be removed.</p>
 </div>
 </td>
 </tr>
@@ -4249,6 +4285,14 @@ Any connector property that is prefixed with <code>log.mining.buffer.infinispan.
 To enable the connector to use Ehcache, set the value of the <code>log.mining.buffer.type</code> to <code>ehcache</code>.</p>
 </div>
 <div class="paragraph">
+<p>With Ehcache, the connector stores the full chunks of the buffered transactions in the Ehcache <code>events</code> cache.
+Each entry of the <code>events</code> cache is therefore a chunk of up to <a href="#oracle-property-log-mining-buffer-chunk-size"><code>log.mining.buffer.chunk.size</code></a> bytes rather than a single event, which you should take into account when you size the cache by entries.
+The connector still keeps the per-event fields described in <a href="#oracle-event-buffering">Event buffering</a>, approximately 67 bytes for each buffered event, and the most recent chunk of each in-progress transaction on the heap.
+Size the heap for the number of events that the connector buffers at once, plus up to <a href="#oracle-property-log-mining-buffer-chunk-size"><code>log.mining.buffer.chunk.size</code></a> bytes for each in-progress transaction.
+If many large transactions are in progress at the same time, you can reduce the heap that their open chunks use by lowering <code>log.mining.buffer.chunk.size</code>.
+When the connector starts, it removes any data that a persistent cache still holds from a previous run.</p>
+</div>
+<div class="paragraph">
 <p>You can customize the Ehcache configuration through a set of cache configuration properties.
 For details about the available properties, see the <a href="#oracle-connector-properties">configuration properties</a> in the <code>log.mining.buffer.ehcache</code> namespace.</p>
 </div>
@@ -4274,7 +4318,7 @@ The following example shows a possible Ehcache configuration:</p>
 </div>
 </div>
 <div class="paragraph">
-<p>The following example shows an Ehcache configuration that includes both a global setting and specific settings for the <code>transactions</code>, <code>processedtransactions</code>, <code>schemachanges</code>, and <code>events</code> caches.</p>
+<p>The following example shows an Ehcache configuration that includes both a global setting and specific settings for the <code>events</code> cache.</p>
 </div>
 <div class="listingblock">
 <div class="title">Example configuration</div>
@@ -4282,12 +4326,67 @@ The following example shows a possible Ehcache configuration:</p>
 <pre class="highlightjs highlight"><code class="language-json hljs" data-lang="json">{
   "log.mining.buffer.type": "ehcache",
   "log.mining.buffer.ehcache.global.config": "&lt;persistence directory=\"./data\"/&gt;",
-  "log.mining.buffer.ehcache.transactions.config": "&lt;resources&gt;&lt;heap unit=\"entries\"&gt;512&lt;/entries&gt;&lt;disk unit=\"B\"&gt;1024000000&lt;/disk&gt;&lt;/resources&gt;",
-  "log.mining.buffer.ehcache.processedtransactions.config": "&lt;resources&gt;&lt;heap unit=\"entries\"&gt;512&lt;/entries&gt;&lt;disk unit=\"B\"&gt;1024000000&lt;/disk&gt;&lt;/resources&gt;",
-  "log.mining.buffer.ehcache.schemachanges.config": "&lt;resources&gt;&lt;heap unit=\"entries\"&gt;512&lt;/entries&gt;&lt;disk unit=\"B\"&gt;1024000000&lt;/disk&gt;&lt;/resources&gt;",
   "log.mining.buffer.ehcache.events.config": "&lt;resources&gt;&lt;heap unit=\"entries\"&gt;512&lt;/entries&gt;&lt;disk unit=\"B\"&gt;1024000000&lt;/disk&gt;&lt;/resources&gt;"
 }</code></pre>
 </div>
+</div>
+</div>
+<div class="sect3">
+<h4 id="oracle-event-buffering-reread-transactions"><a class="anchor" href="#oracle-event-buffering-reread-transactions"></a>Re-reading in-progress transactions</h4>
+<div class="paragraph">
+<p>Oracle LogMiner does not always return rows in SCN order.
+For example, when a statement writes an out-of-line <code>CLOB</code>, <code>BLOB</code>, or <code>XMLTYPE</code> value, LogMiner returns the row for that statement only after the statement completes, and the row retains the SCN at which the statement started.
+By the time that LogMiner returns the row, the connector might already have read rows with higher SCNs from other transactions.
+When <a href="#oracle-property-log-mining-buffer-reread-transactions"><code>log.mining.buffer.reread.transactions</code></a> is set to <code>true</code>, the connector re-reads the in-progress transactions on the next mining step, so that it captures such rows.</p>
+</div>
+<div class="paragraph">
+<p>When this property is set to <code>false</code>, the connector advances the read position to the last row that it read, in the following configurations:</p>
+</div>
+<div class="ulist">
+<ul>
+<li>
+<p><a href="#oracle-property-lob-enabled"><code>lob.enabled</code></a> is set to <code>false</code>, which is the default.</p>
+</li>
+<li>
+<p><a href="#oracle-property-log-mining-buffer-deferred-transaction-start"><code>log.mining.buffer.deferred.transaction.start</code></a> is set to <code>true</code>.
+In this configuration, the mining window also advances block-by-block rather than remaining pinned to the oldest in-progress transaction.</p>
+</li>
+</ul>
+</div>
+<div class="paragraph">
+<p>Advancing the read position reduces the volume of data that the connector reads on each mining step, which can improve performance in environments with many or large in-progress transactions.</p>
+</div>
+<div class="admonitionblock warning">
+<table>
+<tr>
+<td class="icon">
+<i class="fa icon-warning" title="Warning"></i>
+</td>
+<td class="content">
+<div class="paragraph">
+<p>When this property is set to <code>false</code>, the connector can silently lose change events.
+If a mining step ends while a statement that writes an out-of-line LOB or XML value is still running, and the connector reads rows of other transactions with higher SCNs during that step, the next mining step does not read the row of the statement.
+The connector does not emit a change event for the statement and does not log a warning.
+The transaction is otherwise emitted normally, so the loss is difficult to detect.</p>
+</div>
+<div class="paragraph">
+<p>The risk applies to any <code>INSERT</code> or <code>UPDATE</code> on a captured table that has an out-of-line LOB or XML column, even when <code>lob.enabled</code> is <code>false</code> and the connector does not emit LOB values.
+If the transaction later rolls back to a savepoint that undoes such a statement, the connector can also discard an earlier change to the same row in that transaction.
+The risk increases with the size of LOB values, which lengthens the time that the statement runs, and with the volume of concurrent activity in the database.</p>
+</div>
+<div class="paragraph">
+<p>Set this property to <code>false</code> only if you have confirmed that the captured tables do not store LOB or XML values out-of-line, or if you can tolerate the loss of change events.</p>
+</div>
+</td>
+</tr>
+</table>
+</div>
+<div class="paragraph">
+<p>When <code>lob.enabled</code> is set to <code>true</code>, the connector always re-reads the in-progress transactions, and this property has no effect.</p>
+</div>
+<div class="paragraph">
+<p>When <a href="#oracle-property-log-mining-window-max-ms"><code>log.mining.window.max.ms</code></a> advances the mining window past the oldest in-progress transaction and <a href="#oracle-property-lob-enabled"><code>lob.enabled</code></a> is set to <code>false</code>, the connector does not re-read any in-progress transaction during that mining step, and it advances the read position as if this property is set to <code>false</code>.
+The <code>log.mining.window.max.ms</code> property does not apply when <a href="#oracle-property-log-mining-buffer-deferred-transaction-start"><code>log.mining.buffer.deferred.transaction.start</code></a> is set to <code>true</code>, so the mining window remains pinned to the oldest in-progress transaction while the connector re-reads in-progress transactions.</p>
 </div>
 </div>
 </div>
@@ -4357,7 +4456,7 @@ With this property enabled, the connector can capture the following data types:<
 </dd>
 <dt class="hdlist1"><code>Extended strings</code></dt>
 <dd>
-<p><code>VARCHAR2</code>, <code>NVARCHAR2</code>, and <code>RAW</code> columns that exceed the legacy maximum lengths when the database parameter <code>max_string_size</code> is set to <code>EXTENDED</code>.
+<p><code>VARCHAR2</code> and <code>NVARCHAR2</code> columns that exceed the legacy maximum length of 4000 bytes when the database parameter <code>max_string_size</code> is set to <code>EXTENDED</code>.
 For more information about how the connector supports extended strings, see <a href="#support-for-extended-max-string-size">Extended max string size</a>.</p>
 </dd>
 </dl>
@@ -4372,38 +4471,11 @@ During streaming, Oracle includes LOB column values in redo data only when a SQL
 If a DML statement does not modify an LOB column, the change event contains the configured unavailable value placeholder rather than the column&#8217;s current value.</p>
 </div>
 <div class="sect3">
-<h4 id="oracle-internal-events-and-rollback-to-savepoint-handling"><a class="anchor" href="#oracle-internal-events-and-rollback-to-savepoint-handling"></a>INTERNAL events and ROLLBACK TO SAVEPOINT handling</h4>
+<h4 id="oracle-logminer-large-object-change-events"><a class="anchor" href="#oracle-logminer-large-object-change-events"></a>Change events for large object data with LogMiner</h4>
 <div class="paragraph">
-<p>Oracle records INTERNAL events in the redo log for out-of-line LOB operations.
-These events serve two purposes: they associate <code>ROW_ID</code> values with LOB data, and they mark the boundary between successive DML statements.
-The connector uses these boundaries to identify which events belong to a rolled-back statement during <code>ROLLBACK TO SAVEPOINT</code> processing.
-Set the <code>log.mining.include.internal.events</code> property to specify whether the connector captures <code>INTERNAL</code> events.
-The connector requires these events to accurately process <code>ROLLBACK TO SAVEPOINT</code> operations in transactions that modify LOB columns.</p>
-</div>
-<div class="paragraph">
-<p>When a table stores LOB data out-of-line, these events provide the connector with the row identifier that it needs to correctly correlate LOB changes with their parent DML operation.
-This correlation becomes critical when a transaction uses <code>ROLLBACK TO SAVEPOINT</code> to partially undo changes.
-In the absence of the <code>ROW_ID</code> information that an <code>INTERNAL</code> event provides, the connector cannot reliably determine which row a rolled-back LOB operation affects.
-In such scenarios, the connector might emit change events that contain stale LOB field values.</p>
-</div>
-<div class="paragraph">
-<p>The <code>log.mining.include.internal.events</code> property controls whether the connector includes Oracle <code>INTERNAL</code> events in LogMiner queries.
-The <code>log.mining.include.internal.events</code> property accepts the following values:</p>
-</div>
-<div class="dlist">
-<dl>
-<dt class="hdlist1"><code>false</code></dt>
-<dd>
-<p>(Default) The connector excludes <code>INTERNAL</code> events from LogMiner queries.
-This setting reduces the volume of mined redo log data.
-However, after a partial rollback of a transaction that modifies out-of-line LOB columns, the connector might emit change events that contain stale values for affected LOB fields.</p>
-</dd>
-<dt class="hdlist1"><code>true</code></dt>
-<dd>
-<p>The connector includes <code>INTERNAL</code> events in LogMiner queries.
-This setting increases the volume of mined redo log data, but enables the connector to accurately process <code>ROLLBACK TO SAVEPOINT</code> operations for tables with out-of-line LOB columns.</p>
-</dd>
-</dl>
+<p>When <code>lob.enabled</code> is <code>true</code>, the LogMiner adapters emit one change event for each SQL statement that changes a row, in the order in which the transaction made the changes.
+This applies to <code>CLOB</code>, <code>NCLOB</code>, <code>BLOB</code>, <code>XMLTYPE</code>, <code>JSON</code>, and extended string columns in the same way as it does to tables that have none of these columns.
+For example, a transaction that inserts a row and then updates a LOB column of that row results in a create event followed by an update event.</p>
 </div>
 <div class="admonitionblock note">
 <table>
@@ -4413,11 +4485,50 @@ This setting increases the volume of mined redo log data, but enables the connec
 </td>
 <td class="content">
 <div class="paragraph">
-<p>The <code>log.mining.include.internal.events</code> property has no effect unless <code>lob.enabled</code> is also set to <code>true</code>.</p>
+<p>Earlier versions of the connector combined all changes that a transaction made to a row of such a table into the first change event for that row.
+As a result, events could be emitted in a different order than the changes were made, for example, ahead of an earlier change to another table.
+The final state of every row is the same as before, but a transaction can now result in more change events.</p>
 </div>
 </td>
 </tr>
 </table>
+</div>
+<div class="paragraph">
+<p>An application can also change a <code>CLOB</code>, <code>NCLOB</code>, or <code>BLOB</code> value through a LOB locator, for example by calling <code>DBMS_LOB.WRITE</code> or <code>DBMS_LOB.WRITEAPPEND</code>.
+For such a write, the redo log contains only the part of the value that was written.
+The connector emits these writes as update events and determines the complete column value in one of the following ways:</p>
+</div>
+<div class="ulist">
+<ul>
+<li>
+<p>If the transaction itself established the value of the column, for example, because it inserted the row directly before the write, the connector assembles the value from the redo log.</p>
+</li>
+<li>
+<p>In all other cases, the connector reads the column from the database, as it was when the transaction committed, by using a flashback query for the row.</p>
+</li>
+</ul>
+</div>
+<div class="paragraph">
+<p>Be aware of the following consequences of reading a value from the database:</p>
+</div>
+<div class="ulist">
+<ul>
+<li>
+<p>The value is the state of the column at the commit of the transaction.
+If a transaction writes to the same column several times, each of these events contains the same final value.</p>
+</li>
+<li>
+<p>The connector runs one query for each such event.
+A transaction that alternates many locator writes between rows or tables results in one event and one query for each write.</p>
+</li>
+<li>
+<p>If the flashback query cannot return the row, the event contains the <a href="#oracle-property-unavailable-value-placeholder"><code>unavailable.value.placeholder</code></a> for the column.
+This happens when the undo data that the query requires is no longer available, or when the same transaction deletes the row afterward.</p>
+</li>
+</ul>
+</div>
+<div class="paragraph">
+<p>To obtain a value for events that contain the placeholder, you can configure the <a href="../post-processors/reselect-columns.html#reselect-columns-post-processor" class="xref page">Reselect columns post processor</a> with <code>reselect.unavailable.values</code> set to <code>true</code>.</p>
 </div>
 <div class="admonitionblock tip">
 <table>
@@ -4427,18 +4538,42 @@ This setting increases the volume of mined redo log data, but enables the connec
 </td>
 <td class="content">
 <div class="paragraph">
-<p>If your application does not use <code>ROLLBACK TO SAVEPOINT</code> in transactions that modify tables with LOB columns, you can safely leave <code>log.mining.include.internal.events</code> set to <code>false</code>.
-Enable it only when you need accurate partial rollback handling for tables that store LOB data out-of-line.</p>
+<p>To keep the number of change events and queries low, supply the LOB value in the <code>INSERT</code> or <code>UPDATE</code> statement where possible.
+When you write a value through a LOB locator, fill the row directly after you insert it, before the transaction changes other rows.</p>
 </div>
 </td>
 </tr>
 </table>
 </div>
+</div>
+<div class="sect3">
+<h4 id="oracle-internal-events-and-rollback-to-savepoint-handling"><a class="anchor" href="#oracle-internal-events-and-rollback-to-savepoint-handling"></a>INTERNAL events and ROLLBACK TO SAVEPOINT handling</h4>
 <div class="paragraph">
-<p>As an alternative to enabling LOB mining and capturing <code>INTERNAL</code> events, you can set <code>lob.enabled</code> to <code>false</code> and configure the <a href="../post-processors/reselect-columns.html#reselect-columns-post-processor" class="xref page">Reselect columns post processor</a> to re-query LOB column values directly from the database.</p>
+<p>Oracle records INTERNAL events in the redo log for out-of-line LOB operations.
+These events serve two purposes: they associate <code>ROW_ID</code> values with LOB data, and they mark the boundary between successive DML statements.
+The connector uses these boundaries to identify which events belong to a rolled-back statement during <code>ROLLBACK TO SAVEPOINT</code> processing.</p>
 </div>
 <div class="paragraph">
-<p>This approach avoids the overhead of mining LOB-specific redo log entries and <code>INTERNAL</code> events while still ensuring that change events contain correct LOB values, because the post processor retrieves the values directly from the source table.</p>
+<p>When a table stores LOB data out-of-line, these events provide the connector with the row identifier that it needs to correctly correlate LOB changes with their parent DML operation.
+This correlation becomes critical when a transaction uses <code>ROLLBACK TO SAVEPOINT</code> to partially undo changes.
+In the absence of the <code>ROW_ID</code> information that an <code>INTERNAL</code> event provides, the connector cannot reliably determine which row a rolled-back LOB operation affects.</p>
+</div>
+<div class="paragraph">
+<p>Oracle can also roll back a statement that writes LOB or XML values part-way through and run it again.
+The redo log then contains both attempts of the statement, and only the second one completes.
+The <code>INTERNAL</code> events identify the abandoned first attempt, so that the connector does not emit it, either as a duplicate of a committed change or with values that were never committed.</p>
+</div>
+<div class="paragraph">
+<p>For these reasons, when the connector uses the <code>logminer</code> adapter, it always includes <code>INTERNAL</code> events in its LogMiner queries and buffers them with their transaction, regardless of the <code>lob.enabled</code> setting.
+To limit the volume of data that LogMiner returns, the connector does not request the redo SQL of these events, which it never reads.
+The events are never emitted.</p>
+</div>
+<div class="paragraph">
+<p>With the <code>logminer_unbuffered</code> adapter, the connector does not mine <code>INTERNAL</code> events, because LogMiner returns only committed changes and applies a rollback to a savepoint itself.</p>
+</div>
+<div class="paragraph">
+<p>As an alternative to enabling LOB mining, you can set <code>lob.enabled</code> to <code>false</code> and configure the <a href="../post-processors/reselect-columns.html#reselect-columns-post-processor" class="xref page">Reselect columns post processor</a> to re-query LOB column values directly from the database.
+This approach avoids the overhead of mining LOB-specific redo log entries while still ensuring that change events contain correct LOB values, because the post processor retrieves the values directly from the source table.</p>
 </div>
 </div>
 </div>
@@ -4967,7 +5102,7 @@ This field is only present when using the LogMiner connection adapter.</p>
             "EMAIL": "annek@noanswer.org"
         },
         "source": {
-            "version": "3.8.0.Alpha1",
+            "version": "3.8.0.Beta1",
             "name": "server1",
             "ts_ms": 1520085154000,
             "ts_us": 1520085154000000,
@@ -5068,7 +5203,7 @@ You can use the <a href="../configuration/avro.html#avro-serialization" class="x
             "EMAIL": "anne@example.com"
         },
         "source": {
-            "version": "3.8.0.Alpha1",
+            "version": "3.8.0.Beta1",
             "name": "server1",
             "ts_ms": 1520085811000,
             "ts_us": 1520085811000000,
@@ -5171,7 +5306,7 @@ The <code>schema</code> portion of the <em>delete</em> event is identical to the
         },
         "after": null,
         "source": {
-            "version": "3.8.0.Alpha1",
+            "version": "3.8.0.Beta1",
             "name": "server1",
             "ts_ms": 1520085153000,
             "ts_us": 1520085153000000,
@@ -5248,7 +5383,7 @@ The message key is <code>null</code> in this case, the message value looks like 
         "before": null,
         "after": null,
         "source": {
-            "version": "3.8.0.Alpha1",
+            "version": "3.8.0.Beta1",
             "connector": "oracle",
             "name": "oracle_server",
             "ts_ms": 1638974535000,
@@ -6718,6 +6853,32 @@ If a column may contain BC values at nanosecond precision, use <code>time.precis
 </table>
 </div>
 </div>
+<div class="sect3">
+<h4 id="oracle-temporal-types-zero-dates"><a class="anchor" href="#oracle-temporal-types-zero-dates"></a>Zero dates</h4>
+<div class="paragraph">
+<p>Oracle does not permit SQL to store a <code>DATE</code>, <code>TIMESTAMP</code>, <code>TIMESTAMP WITH TIME ZONE</code>, or <code>TIMESTAMP WITH LOCAL TIME ZONE</code> value with a month or day of <code>0</code>, but some applications that use the Oracle Call Interface (OCI) can write such values, for example, <code>0000-00-00 00:00:00</code>, directly in their internal form.
+Because these zero dates do not represent a valid point in time, the connector emits them in the same way as an absent value:</p>
+</div>
+<div class="ulist">
+<ul>
+<li>
+<p>If the column is optional, the connector emits <code>null</code>.</p>
+</li>
+<li>
+<p>If the column is <code>NOT NULL</code> and has a default value, the connector emits the column default value.</p>
+</li>
+<li>
+<p>If the column is <code>NOT NULL</code> and has no default value, the connector emits the epoch, <code>1970-01-01 00:00:00</code>, in the representation of the configured <code>time.precision.mode</code>.</p>
+</li>
+</ul>
+</div>
+<div class="paragraph">
+<p>Only a month or day of <code>0</code> identifies a zero date; values with a zero year and a valid month and day are emitted as described in <a href="#oracle-temporal-types-bc-era">BC era and pre-Gregorian dates</a>.
+During snapshots, the connector logs a warning for each zero date that it reads.
+To silence these warnings, set the level of the <code>io.debezium.connector.oracle.OracleConnection.ZeroDates</code> logger to <code>ERROR</code>.
+To replace zero dates in <code>DATE</code> and <code>TIMESTAMP</code> columns with a value of your choice, use the <a href="#debezium-oracle-connector-custom-converters-zero-date-fallback">zero date fallback converter</a>.</p>
+</div>
+</div>
 </div>
 <div class="sect2">
 <h3 id="oracle-rowid-types"><a class="anchor" href="#oracle-rowid-types"></a>ROWID types</h3>
@@ -6804,7 +6965,7 @@ Please let us know if you encounter any problems with using these data types.</p
 </div>
 <div class="paragraph">
 <p>Because the Oracle OCI driver cannot read metadata for tables that contain a <code>JSON</code> column type, connectors configured to use the Oracle XStream adapter the connector cannot capture <code>JSON</code> data.
-This limitation applies to all Oracle 21.x and 23.x drivers tested through version 23.26.1.</p>
+This limitation applies to all Oracle 21.x and 23.x drivers tested through version 23.26.4.</p>
 </div>
 </td>
 </tr>
@@ -6964,6 +7125,9 @@ To add a <code>CustomConverter</code> to the connector, follow the instructions 
 <li>
 <p><a href="#debezium-oracle-connector-custom-converters-raw-to-string"><code>RAW</code> to String</a></p>
 </li>
+<li>
+<p><a href="#debezium-oracle-connector-custom-converters-zero-date-fallback">Zero date fallback</a></p>
+</li>
 </ul>
 </div>
 <div class="sect2">
@@ -7062,6 +7226,90 @@ For example, if the database encoding is <code>WE8ISO8859P1</code>, this field w
 </tr>
 </tbody>
 </table>
+</div>
+<div class="sect2">
+<h3 id="debezium-oracle-connector-custom-converters-zero-date-fallback"><a class="anchor" href="#debezium-oracle-connector-custom-converters-zero-date-fallback"></a>Zero date fallback</h3>
+<div class="paragraph">
+<p>By default, the connector emits an Oracle <a href="#oracle-temporal-types-zero-dates">zero date</a> in the same way as an absent value: <code>null</code> for an optional column, the column default for a <code>NOT NULL</code> column with a default value, or the epoch otherwise.
+To replace zero dates with a value of your choice, you can configure Debezium to use the <code>ZeroDateFallbackConverter</code>.
+The converter applies to <code>DATE</code> and <code>TIMESTAMP</code> columns; it does not apply to <code>TIMESTAMP WITH TIME ZONE</code> or <code>TIMESTAMP WITH LOCAL TIME ZONE</code> columns, which always use the default zero date handling.
+The converter emits <code>DATE</code> and <code>TIMESTAMP(0 - 3)</code> columns as <code>io.debezium.time.Timestamp</code>, <code>TIMESTAMP(4 - 6)</code> columns as <code>io.debezium.time.MicroTimestamp</code>, and <code>TIMESTAMP(7 - 9)</code> columns as <code>io.debezium.time.NanoTimestamp</code>, regardless of the <code>time.precision.mode</code>.
+The following example shows how to add the <code>ZeroDateFallbackConverter</code> to the connector configuration:</p>
+</div>
+<div class="listingblock">
+<div class="title">Example: <code>ZeroDateFallbackConverter</code> configuration</div>
+<div class="content">
+<pre class="highlightjs highlight"><code class="language-none hljs">converters=zero-date
+zero-date.type=io.debezium.connector.oracle.converters.ZeroDateFallbackConverter
+zero-date.selector=.*.MY_TABLE.*
+zero-date.fallback.date=NULL
+zero-date.column.ORCLPDB1.MYSCHEMA.MY_TABLE.CREATED.fallback=1900-01-01 00:00:00</code></pre>
+</div>
+</div>
+<table class="tableblock frame-all grid-all stretch">
+<caption class="title">Table 12. ZeroDateFallbackConverter configuration properties</caption>
+<colgroup>
+<col style="width: 10%;">
+<col style="width: 20%;">
+<col style="width: 70%;">
+</colgroup>
+<thead>
+<tr>
+<th class="tableblock halign-left valign-top">Property</th>
+<th class="tableblock halign-left valign-top">Default</th>
+<th class="tableblock halign-left valign-top">Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td class="tableblock halign-left valign-top"><p class="tableblock"><code>target.types</code></p></td>
+<td class="tableblock halign-left valign-top"><p class="tableblock"><code>DATE,TIMESTAMP</code></p></td>
+<td class="tableblock halign-left valign-top"><p class="tableblock">A comma-separated list of the column types that the converter processes.</p></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><p class="tableblock"><code>fallback.date</code></p></td>
+<td class="tableblock halign-left valign-top"><p class="tableblock"><code>NULL</code></p></td>
+<td class="tableblock halign-left valign-top"><p class="tableblock">The value that the converter emits for a zero date or a <code>NULL</code> value in a <code>DATE</code> column.
+If set to <code>NULL</code>, the converter emits <code>null</code> and makes the field optional.
+Otherwise, specify a UTC value in the format <code>yyyy-MM-dd</code> or <code>yyyy-MM-dd HH:mm:ss</code>.
+The field&#8217;s default value is set to the specified value, overriding any column default, and for <code>NOT NULL</code> columns the field remains required.</p></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><p class="tableblock"><code>fallback.timestamp</code></p></td>
+<td class="tableblock halign-left valign-top"><p class="tableblock"><code>NULL</code></p></td>
+<td class="tableblock halign-left valign-top"><p class="tableblock">The value that the converter emits for a zero date or a <code>NULL</code> value in a <code>TIMESTAMP</code> column, in the same format as <code>fallback.date</code>, optionally with fractional seconds.</p></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><p class="tableblock"><code>column.&lt;database&gt;.&lt;schema&gt;.&lt;table&gt;.&lt;column&gt;.fallback</code></p></td>
+<td class="tableblock halign-left valign-top"><p class="tableblock"><em>n/a</em></p></td>
+<td class="tableblock halign-left valign-top"><p class="tableblock">Overrides the type-level fallback for a single column.
+The database, schema, table, and column names in the property key are case-sensitive, and must match the names exactly as they are stored in the Oracle data dictionary, for example, <code>ORCLPDB1.MYSCHEMA.MY_TABLE.CREATED</code> for objects created with unquoted identifiers.</p></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><p class="tableblock"><code>selector</code></p></td>
+<td class="tableblock halign-left valign-top"><p class="tableblock"><code>.*</code></p></td>
+<td class="tableblock halign-left valign-top"><p class="tableblock">A comma-separated list of regular expressions, matched against <code>&lt;database&gt;.&lt;schema&gt;.&lt;table&gt;.&lt;column&gt;</code>, that specifies the columns that the converter processes.
+The regular expressions are matched case-insensitively.</p></td>
+</tr>
+</tbody>
+</table>
+<div class="admonitionblock important">
+<table>
+<tr>
+<td class="icon">
+<i class="fa icon-important" title="Important"></i>
+</td>
+<td class="content">
+<div class="paragraph">
+<p>The converter cannot always distinguish a zero date from a <code>NULL</code> value, so it replaces every <code>NULL</code> value in a selected column with the configured fallback, during snapshots and streaming alike.
+If you configure a value other than <code>NULL</code>, genuine <code>NULL</code> values in optional columns are also emitted as that value.
+Because the default <code>selector</code> (<code>.*</code>) selects every <code>DATE</code> and <code>TIMESTAMP</code> column, combining it with a value other than <code>NULL</code> affects all optional temporal columns.
+To avoid this, use the <code>selector</code> to restrict the converter to <code>NOT NULL</code> columns.</p>
+</div>
+</td>
+</tr>
+</table>
+</div>
 </div>
 </div>
 </div>
@@ -7761,7 +8009,54 @@ Once the database is updated to <code>EXTENDED</code> string support, that canno
 </table>
 </div>
 <div class="paragraph">
-<p>For the Debezium Oracle connector, when the database parameter <code>max_string_size</code> is <code>EXTENDED</code>, the <code>lob.enabled</code> connector configuration option should be set to <code>true</code> to capture changes made to <code>VARCHAR2</code> and <code>NVARCHAR2</code> fields that have string lengths that exceed 4000 bytes or <code>RAW</code> fields with more than 2000 bytes.</p>
+<p>For the Debezium Oracle connector, when the database parameter <code>max_string_size</code> is <code>EXTENDED</code>, the <code>lob.enabled</code> connector configuration option should be set to <code>true</code> to capture changes made to <code>VARCHAR2</code> and <code>NVARCHAR2</code> fields that have string lengths that exceed 4000 bytes.
+The connector does not support extended <code>RAW</code> fields with more than 2000 bytes.</p>
+</div>
+<div class="paragraph">
+<p>To decide whether a <code>VARCHAR2</code> or <code>NVARCHAR2</code> column is an extended string column, the connector compares the maximum length of the column in bytes, as reported by the <code>DATA_LENGTH</code> column of the <code>ALL_TAB_COLUMNS</code> view, with the 4000 byte limit, and not the declared length of the column.
+For a column that uses character length semantics, such as <code>VARCHAR2(2000 CHAR)</code>, and for every <code>NVARCHAR2</code> column, the maximum byte length depends on the character set.
+For example, in a database that uses the <code>AL32UTF8</code> character set, a <code>VARCHAR2(2000 CHAR)</code> column can store up to 8000 bytes, and so the connector treats it as an extended string column.</p>
+</div>
+<div class="paragraph">
+<p>When the connector reads the definition of a table from the database, for example during a snapshot, it uses the byte length that the database reports.
+When the connector parses the DDL for a table that is created or altered while it streams changes, it calculates the byte length from the declared length and the character set, with the following limitations:</p>
+</div>
+<div class="ulist">
+<ul>
+<li>
+<p>For a <code>VARCHAR2</code> column that does not specify <code>CHAR</code> or <code>BYTE</code>, the connector uses the value of the <code>NLS_LENGTH_SEMANTICS</code> parameter, which it reads when it starts.
+The connector reads this parameter, <code>max_string_size</code>, and the character sets from the pluggable database when <a href="#oracle-property-database-pdb-name"><code>database.pdb.name</code></a> is set, because these settings can differ between the root container and a pluggable database.
+The connector cannot detect a session that sets a different value for <code>NLS_LENGTH_SEMANTICS</code> when it creates or alters a table.</p>
+</li>
+<li>
+<p>For a <code>VARCHAR2</code> column with character length semantics in a database whose character set is multibyte but not Unicode, such as <code>ZHS16GBK</code> or <code>JA16SJIS</code>, the connector estimates the bytes for each character from the number of bits in the character set name, for example 2 bytes for <code>ZHS16GBK</code>.
+If the estimate is larger than the actual width, the connector might treat a column that cannot exceed 4000 bytes as an extended string column, which only affects how its changes are mined.
+When <code>lob.enabled</code> is <code>true</code>, the connector logs a warning at startup with the estimate that it uses.</p>
+</li>
+</ul>
+</div>
+<div class="admonitionblock important">
+<table>
+<tr>
+<td class="icon">
+<i class="fa icon-important" title="Important"></i>
+</td>
+<td class="content">
+<div class="paragraph">
+<p>Earlier versions of the connector compared the declared length of a column with these limits.
+As a result, they did not capture changes to <code>VARCHAR2</code> columns that use character length semantics or to <code>NVARCHAR2</code> columns whose byte length exceeds 4000 bytes, and emitted the values of such columns as <code>null</code>.
+The schema history that earlier versions recorded does not include the byte length of columns.
+If the database parameter <code>max_string_size</code> is <code>EXTENDED</code>, after you upgrade the connector, run a snapshot with <a href="#oracle-property-snapshot-mode"><code>snapshot.mode</code></a> set to <code>recovery</code> to rebuild the schema history topic.</p>
+</div>
+<div class="paragraph">
+<p>Until you rebuild the schema history, the connector continues to use the declared length for columns that were recorded by an earlier version.
+It logs a warning for each table that has such a column that is not detected as an extended string column, but whose declared length could exceed 4000 bytes with character length semantics.
+A DDL statement corrects only the columns that it redefines with a data type, for example, <code>ALTER TABLE &#8230;&#8203; MODIFY (c1 VARCHAR2(2000 CHAR))</code>, or all columns of a table that is dropped and re-created.
+Other DDL changes, such as <code>ALTER TABLE &#8230;&#8203; ADD</code>, do not correct the existing columns of the table.</p>
+</div>
+</td>
+</tr>
+</table>
 </div>
 <div class="paragraph">
 <p>When set to <code>EXTENDED</code>, Oracle performs an implicit conversion of the character data in-flight when the byte length of the string data exceeds the legacy maximums.
@@ -7821,7 +8116,7 @@ For more information, see <a href="https://issues.redhat.com/browse/DBZ-8034">DB
 <div class="title">Procedure</div>
 <ol class="arabic">
 <li>
-<p>Download the Debezium <a href="https://repo1.maven.org/maven2/io/debezium/debezium-connector-oracle/3.8.0.Alpha1/debezium-connector-oracle-3.8.0.Alpha1-plugin.tar.gz">Oracle connector plug-in archive</a>.</p>
+<p>Download the Debezium <a href="https://repo1.maven.org/maven2/io/debezium/debezium-connector-oracle/3.8.0.Beta1/debezium-connector-oracle-3.8.0.Beta1-plugin.tar.gz">Oracle connector plug-in archive</a>.</p>
 </li>
 <li>
 <p>Extract the files into your Kafka Connect environment.</p>
@@ -9642,6 +9937,20 @@ Set the value to <code>0</code> to use the JDBC driver&#8217;s default fetch siz
 </tr>
 <tr>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="oracle-property-transaction-metadata-factory"></a><a href="#oracle-property-transaction-metadata-factory"><code>transaction.metadata.factory</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>io.debezium.pipeline.txmetadata.DefaultTransactionMetadataFactory</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>Determines the class that the connector uses to track transaction context and build the data structures and schemas to represent transactions.
+The class must implement <code>io.debezium.pipeline.txmetadata.spi.TransactionMetadataFactory</code>.
+A custom factory can provide its own transaction context, which the connector stores in and restores from the connector offsets, so that the context can keep additional per-transaction state across connector restarts.
+For more information, see <a href="#oracle-transaction-metadata">Transaction Metadata</a>.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
 <p><a id="oracle-property-log-mining-read-only"></a><a href="#oracle-property-log-mining-read-only"><code>log.mining.read.only</code></a></p>
 </div></div></td>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
@@ -9889,19 +10198,21 @@ When the connector re-reads previously mined logs, as can occur after a restart,
 <dt class="hdlist1"><code>memory</code></dt>
 <dd>
 <p>Uses the JVM process' heap to buffer all transaction data.
-Set this option if you don&#8217;t expect the connector to process a high number of long-running or large transactions.
-When this option is active, the buffer state is not persisted across restarts.
-Following a restart, recreate the buffer from the SCN value of the current offset.</p>
+Set this option if you don&#8217;t expect the connector to process a high number of long-running or large transactions.</p>
 </dd>
 <dt class="hdlist1"><code>infinispan_embedded</code></dt>
 <dd>
-<p>This option uses an embedded Infinispan cache to buffer transaction data and persist it to disk.</p>
+<p>This option uses an embedded Infinispan cache to buffer transaction data, which can overflow to disk.</p>
 </dd>
 <dt class="hdlist1"><code>infinispan_remote</code></dt>
 <dd>
-<p>This option uses a remote Infinispan cluster to buffer transaction data and persist it to disk.</p>
+<p>This option uses a remote Infinispan cluster to buffer transaction data.</p>
 </dd>
 </dl>
+</div>
+<div class="paragraph">
+<p>With every buffer type, the buffer state is not reused across restarts.
+Following a restart, the connector recreates the buffer from the SCN value of the current offset.</p>
 </div></div></td>
 </tr>
 <tr>
@@ -9989,7 +10300,61 @@ When disabled, the transaction buffer will not store the information, reducing t
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
 <p>The maximum number of events a transaction is capable of having in the transaction buffer.
 Transactions with event counts that exceed this threshold not be emitted and will be abandoned.
+Changes that a <code>ROLLBACK TO SAVEPOINT</code> undoes count toward the threshold, because they are only left out when the transaction commits.
 The default behavior is there is no transaction event threshold.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="oracle-property-log-mining-buffer-chunk-size"></a><a href="#oracle-property-log-mining-buffer-chunk-size"><code>log.mining.buffer.chunk.size</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>65536</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>The size in bytes of the chunks in which the transaction buffer stores the redo SQL and other values of the consecutive events of a transaction.
+A full chunk is compressed as <a href="#oracle-property-log-mining-buffer-compression"><code>log.mining.buffer.compression</code></a> specifies, and stored on the heap for the <code>memory</code> buffer type, or in the <code>events</code> cache for the Ehcache and Infinispan buffer types.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="oracle-property-log-mining-buffer-compression"></a><a href="#oracle-property-log-mining-buffer-compression"><code>log.mining.buffer.compression</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>lz4</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>Specifies how the transaction buffer compresses a payload chunk once it is full.
+Compression reduces the space that the redo SQL of a transaction occupies, on the heap or in the <code>events</code> cache, at the cost of compressing each chunk while mining and decompressing it when the transaction commits.
+Specify one of the following values:</p>
+</div>
+<div class="dlist">
+<dl>
+<dt class="hdlist1"><code>lz4</code></dt>
+<dd>
+<p>The connector compresses each full chunk with LZ4.</p>
+</dd>
+<dt class="hdlist1"><code>none</code></dt>
+<dd>
+<p>The connector does not compress chunks.
+Use this value where space is plentiful or the stored data does not compress well.</p>
+</dd>
+</dl>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="oracle-property-log-mining-buffer-growth-max"></a><a href="#oracle-property-log-mining-buffer-growth-max"><code>log.mining.buffer.growth.max</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>65536</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>The most event slots by which the transaction buffer grows the per-event arrays of a transaction at a time.
+The arrays double until a growth step reaches this value, and grow by this value from then on, which bounds the unused slots of a large transaction.
+Every buffer type keeps these arrays on the heap.
+The connector copies the arrays each time they grow, so a lower value copies the events of a large transaction more often.
+The value must be at least <code>1024</code>.</p>
 </div></div></td>
 </tr>
 <tr>
@@ -10006,18 +10371,6 @@ For more information, see <a href="#oracle-event-buffering-infinispan">Infinispa
 </tr>
 <tr>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p><a id="oracle-property-log-mining-buffer-infinispan-cache-transactions"></a><a href="#oracle-property-log-mining-buffer-infinispan-cache-transactions"><code>log.mining.buffer.infinispan.cache.transactions</code></a></p>
-</div></div></td>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>No default</p>
-</div></div></td>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>The XML configuration for the Infinispan transaction cache.
-For more information, see <a href="#oracle-event-buffering-infinispan">Infinispan event buffering</a>.</p>
-</div></div></td>
-</tr>
-<tr>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
 <p><a id="oracle-property-log-mining-buffer-infinispan-cache-events"></a><a href="#oracle-property-log-mining-buffer-infinispan-cache-events"><code>log.mining.buffer.infinispan.cache.events</code></a></p>
 </div></div></td>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
@@ -10025,30 +10378,8 @@ For more information, see <a href="#oracle-event-buffering-infinispan">Infinispa
 </div></div></td>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
 <p>The XML configuration for the Infinispan events cache.
+Each entry of this cache is a chunk of the redo SQL and other values of consecutive events of a transaction.
 For more information, see <a href="#oracle-event-buffering-infinispan">Infinispan event buffering</a>.</p>
-</div></div></td>
-</tr>
-<tr>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p><a id="oracle-property-log-mining-buffer-infinispan-cache-processed-transactions"></a><a href="#oracle-property-log-mining-buffer-infinispan-cache-processed-transactions"><code>log.mining.buffer.infinispan.cache.processed_transactions</code></a></p>
-</div></div></td>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>No default</p>
-</div></div></td>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>The XML configuration for the Infinispan processed transactions cache.
-For more information, see <a href="#oracle-event-buffering-infinispan">Infinispan event buffering</a>.</p>
-</div></div></td>
-</tr>
-<tr>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p><a id="oracle-property-log-mining-buffer-infinispan-cache-schema-changes"></a><a href="#oracle-property-log-mining-buffer-infinispan-cache-schema-changes"><code>log.mining.buffer.infinispan.cache.schema_changes</code></a></p>
-</div></div></td>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>No default</p>
-</div></div></td>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>The XML configuration for the Infinispan schema changes cache.</p>
 </div></div></td>
 </tr>
 <tr>
@@ -10065,42 +10396,6 @@ For more information, see <a href="#oracle-event-buffering-ehcache">Ehcache even
 </tr>
 <tr>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p><a id="oracle-property-log-mining-buffer-ehcache-transactions-config"></a><a href="#oracle-property-log-mining-buffer-ehcache-transactions-config"><code>log.mining.buffer.ehcache.transactions.config</code></a></p>
-</div></div></td>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>No default</p>
-</div></div></td>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>The XML configuration for the Ehcache transactions configuration.
-For more information, see <a href="#oracle-event-buffering-ehcache">Ehcache event buffering</a>.</p>
-</div></div></td>
-</tr>
-<tr>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p><a id="oracle-property-log-mining-buffer-ehcache-processedtransactions-config"></a><a href="#oracle-property-log-mining-buffer-ehcache-processedtransactions-config"><code>log.mining.buffer.ehcache.processedtransactions.config</code></a></p>
-</div></div></td>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>No default</p>
-</div></div></td>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>The XML configuration for the Ehcache processed/emitted transactions configuration.
-For more information, see <a href="#oracle-event-buffering-ehcache">Ehcache event buffering</a>.</p>
-</div></div></td>
-</tr>
-<tr>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p><a id="oracle-property-log-mining-buffer-ehcache-schemachanges-config"></a><a href="#oracle-property-log-mining-buffer-ehcache-schemachanges-config"><code>log.mining.buffer.ehcache.schemachanges.config</code></a></p>
-</div></div></td>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>No default</p>
-</div></div></td>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>The XML configuration for the Ehcache schema changes configuration.
-For more information, see <a href="#oracle-event-buffering-ehcache">Ehcache event buffering</a>.</p>
-</div></div></td>
-</tr>
-<tr>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
 <p><a id="oracle-property-log-mining-buffer-ehcache-events-config"></a><a href="#oracle-property-log-mining-buffer-ehcache-events-config"><code>log.mining.buffer.ehcache.events.config</code></a></p>
 </div></div></td>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
@@ -10108,6 +10403,7 @@ For more information, see <a href="#oracle-event-buffering-ehcache">Ehcache even
 </div></div></td>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
 <p>The XML configuration for the Ehcache events configuration.
+Each entry of this cache is a chunk of the redo SQL and other values of consecutive events of a transaction.
 For more information, see <a href="#oracle-event-buffering-ehcache">Ehcache event buffering</a>.</p>
 </div></div></td>
 </tr>
@@ -10122,8 +10418,9 @@ For more information, see <a href="#oracle-event-buffering-ehcache">Ehcache even
 <p>Specifies whether the buffer state is deleted after the connector stops in a graceful, expected way.</p>
 </div>
 <div class="paragraph">
-<p>This setting only impacts buffer implementations that persist state across restarts, such as <code>infinispan</code>.
-The default behavior is that the buffer state is always retained between restarts.</p>
+<p>This setting only impacts buffer implementations that store state outside the JVM heap, such as <code>infinispan</code>.
+When set to <code>false</code>, the buffer state is left in place when the connector stops, and the connector clears it when it starts again.
+The connector never reuses the buffer state of a previous run; it mines the in-progress transactions again from its offsets.</p>
 </div>
 <div class="paragraph">
 <p>Set to <code>true</code> only in testing or development environments.</p>
@@ -10205,6 +10502,20 @@ If <code>log.mining.archive.log.only.mode</code> is not enabled, this setting is
 </tr>
 <tr>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="oracle-property-log-mining-poll-interval-ms"></a><a href="#oracle-property-log-mining-poll-interval-ms"><code>log.mining.poll.interval.ms</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>1000</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>The number of milliseconds that the connector waits between each LogMiner mining pass.
+Increase this value to reduce how frequently the connector polls the database for changes.
+A higher value lowers the load that the connector places on the database, but can increase the latency between an operation being committed and the connector emitting the associated change event.
+The value must be greater than <code>0</code>.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
 <p><a id="oracle-property-log-mining-buffer-deferred-transaction-start"></a><a href="#oracle-property-log-mining-buffer-deferred-transaction-start"><code>log.mining.buffer.deferred.transaction.start</code></a></p>
 </div></div></td>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
@@ -10216,6 +10527,10 @@ When set to <code>true</code>, the connector stores only lightweight transaction
 </div>
 <div class="paragraph">
 <p>This option cannot be enabled when <a href="#oracle-property-lob-enabled"><code>lob.enabled</code></a> is set to <code>true</code>.</p>
+</div>
+<div class="paragraph">
+<p>By default, while transactions are in progress, the mining window is pinned to the oldest in-progress transaction because <a href="#oracle-property-log-mining-buffer-reread-transactions"><code>log.mining.buffer.reread.transactions</code></a> is set to <code>true</code>.
+To retain the block-by-block sliding mining window of deferred transaction start behavior, set <code>log.mining.buffer.reread.transactions</code> to <code>false</code>, after you review the risks that are described in <a href="#oracle-event-buffering-reread-transactions">Re-reading in-progress transactions</a>.</p>
 </div></div></td>
 </tr>
 <tr>
@@ -10234,6 +10549,12 @@ When set to <code>0</code>, transactions are retained until a commit or rollback
 Because all of the DML operations that are part of a transaction are buffered until a commit or rollback is detected,
 long-running transactions should be avoided in order to not overflow that buffer.
 Any transaction that exceeds this configured value is discarded entirely, and the connector does not emit any messages for the operations that were part of the transaction.</p>
+</div>
+<div class="paragraph">
+<p>Discarding a transaction does not move the connector offset past it.
+The offset continues to follow the oldest in-progress transaction and the last commit or rollback.
+As a result, if the connector restarts before it records a later commit or rollback, it reads the discarded transaction again from its start.
+If the connector then reads the transaction&#8217;s commit before the transaction exceeds this configured value again, it emits the transaction.</p>
 </div></div></td>
 </tr>
 <tr>
@@ -10250,6 +10571,21 @@ When set to <code>0</code>, the connector retains the deferred metadata until a 
 <div class="paragraph">
 <p>Use this setting with deferred transaction start behavior to bound the amount of memory used by transactions that never progress beyond <code>START</code>.
 This setting does not affect transactions that have already been promoted into the main transaction cache.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="oracle-property-log-mining-buffer-reread-transactions"></a><a href="#oracle-property-log-mining-buffer-reread-transactions"><code>log.mining.buffer.reread.transactions</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>true</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>Boolean value that specifies whether each mining step re-reads the buffered LogMiner transactions from the start of the oldest in-progress transaction while transactions are in progress.</p>
+</div>
+<div class="paragraph">
+<p>Setting this property to <code>false</code> can reduce the volume of data that the connector reads, but can cause the connector to silently lose change events.
+Before you change this property, review the risks that are described in <a href="#oracle-event-buffering-reread-transactions">Re-reading in-progress transactions</a>.</p>
 </div></div></td>
 </tr>
 <tr>
@@ -10384,32 +10720,6 @@ This configuration is ignored when using the XStream or OpenLogReplicator adapte
 </tr>
 <tr>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p><a id="oracle-property-log-mining-include-internal-events"></a><a href="#oracle-property-log-mining-include-internal-events"><code>log.mining.include.internal.events</code></a></p>
-</div></div></td>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p><code>false</code></p>
-</div></div></td>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>Specifies whether the connector captures <code>INTERNAL</code> events.
-Set one of the following values:
-<code>false</code>:: (default) The connector does not capture <code>INTERNAL</code> events.
-Set this option to reduce the volume of redo log data that the connector processes.
-After a partial rollback of a transaction that modifies externally stored LOB data, the change events that the connector emits might contain stale values for the affected LOB fields.</p>
-</div>
-<div class="dlist">
-<dl>
-<dt class="hdlist1"><code>true</code></dt>
-<dd>
-<p>The connector captures <code>INTERNAL</code> events.
-Set this option to enable the connector to accurately handle <code>ROLLBACK TO SAVEPOINT</code> operations for tables with out-of-line LOB columns.
-This option can result in an increased volume of redo log data.
-For more information, see <a href="#capturing-large-object-data">Capturing large object data</a>.</p>
-</dd>
-</dl>
-</div></div></td>
-</tr>
-<tr>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
 <p><a id="oracle-property-lob-enabled"></a><a href="#oracle-property-lob-enabled"><code>lob.enabled</code></a></p>
 </div></div></td>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
@@ -10476,6 +10786,20 @@ rac.nodes=192.168.1.100,192.168.1.101:1522</code></pre>
 </div>
 <div class="paragraph">
 <p>If you supply a raw JDBC URL for the database by using the <a href="#oracle-property-database-url"><code>database.url</code></a> property, instead of defining a value for <code>database.port</code>, each RAC node entry must explicitly specify a port value.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="oracle-property-table-filter-excluded-cache-size"></a><a href="#oracle-property-table-filter-excluded-cache-size"><code>table.filter.excluded.cache.size</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>0</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>The maximum number of excluded tables whose filter decision the connector caches.
+The connector asks the table filter about every table on the server, for example during a snapshot, and by default remembers all of the answers, which takes memory in proportion to the number of excluded tables.
+Set a positive value to bound the cache: beyond it, the least recently used decisions are evicted and evaluated again when needed.
+The default value <code>0</code> does not evict anything.</p>
 </div></div></td>
 </tr>
 <tr>
@@ -11030,7 +11354,7 @@ Set the property to one of the following values:</p>
 <p>The following table describes the <code>schema.history.internal</code> properties for configuring the Debezium connector.</p>
 </div>
 <table class="tableblock frame-all grid-all stretch">
-<caption class="title">Table 12. Connector database schema history configuration properties</caption>
+<caption class="title">Table 13. Connector database schema history configuration properties</caption>
 <colgroup>
 <col style="width: 33%;">
 <col style="width: 17%;">
@@ -11253,7 +11577,7 @@ schema.history.internal.consumer.ssl.key.password=test1234</code></pre>
 <p>The following table describes the Kafka <code>signal</code> properties.</p>
 </div>
 <table class="tableblock frame-all grid-all stretch">
-<caption class="title">Table 13. Kafka signals configuration properties</caption>
+<caption class="title">Table 14. Kafka signals configuration properties</caption>
 <colgroup>
 <col style="width: 33%;">
 <col style="width: 17%;">
@@ -11348,7 +11672,7 @@ For example, the connector passes properties such as <code>signal.consumer.secur
 <p>The following table describes properties that you can use to configure the Debezium sink <code>notification</code> channel.</p>
 </div>
 <table class="tableblock frame-all grid-all stretch">
-<caption class="title">Table 14. Sink notification configuration properties</caption>
+<caption class="title">Table 15. Sink notification configuration properties</caption>
 <colgroup>
 <col style="width: 33%;">
 <col style="width: 17%;">
@@ -12154,7 +12478,7 @@ Available when <a href="#oracle-property-statistics-metrics-enabled"><code>stati
 <p>The Debezium Oracle connector also provides the following additional streaming metrics:</p>
 </div>
 <table class="tableblock frame-all grid-all stretch">
-<caption class="title">Table 15. Descriptions of additional streaming metrics</caption>
+<caption class="title">Table 16. Descriptions of additional streaming metrics</caption>
 <colgroup>
 <col style="width: 45%;">
 <col style="width: 25%;">
@@ -12618,7 +12942,8 @@ For more information, see <a href="#oracle-property-log-mining-transaction-reten
 <p><code>long</code></p>
 </div></div></td>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>The number of events in the transaction buffer.</p>
+<p>The number of events in the transaction buffer.
+This includes changes that a <code>ROLLBACK TO SAVEPOINT</code> undid, because the connector leaves them out only when the transaction commits.</p>
 </div></div></td>
 </tr>
 <tr>
@@ -12832,6 +13157,21 @@ Unlike <a href="#oracle-streaming-metrics-abandoned-transaction-count"><code>Aba
 <p>The number of times that the system change number was checked for advancement and remains unchanged.
 A high value can indicate that a long-running transactions is ongoing and is preventing the connector from flushing the most recently processed system change number to the connector&#8217;s offsets.
 When conditions are optimal, the value should be close to or equal to <code>0</code>.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="oracle-streaming-metrics-ambiguous-transaction-id-count"></a><a href="#oracle-streaming-metrics-ambiguous-transaction-id-count"><code>AmbiguousTransactionIdCount</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>long</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>The number of times that a row whose transaction id has no sequence matched more than one transaction in flight with the same undo segment and slot.
+LogMiner reports a transaction id without its sequence when the transaction started before the mining session.
+Oracle reuses an undo slot only after its transaction has ended, so the connector assigns the row to the most recent of those transactions.
+The connector counts this, and logs a warning, once per mining pass for each older transaction, for as long as that transaction remains in the buffer.
+A value greater than <code>0</code> means that the connector never saw the commit or rollback for one or more transactions.</p>
 </div></div></td>
 </tr>
 <tr>
@@ -13097,7 +13437,7 @@ The message does not contain the update to the schema.
 Instead, it contains the complete new schema structure.</p>
 </div>
 <table class="tableblock frame-all grid-all stretch">
-<caption class="title">Table 16. Action parameters</caption>
+<caption class="title">Table 17. Action parameters</caption>
 <colgroup>
 <col style="width: 25%;">
 <col style="width: 75%;">
@@ -13196,7 +13536,7 @@ Instead, it contains the complete new schema structure.</p>
 After the connector&#8217;s commit SCN advances beyond the DDL change, to prevent unparseable DDL statements from being skipped unexpectedly, return the connector configuration to its previous state.</p>
 </div>
 <table class="tableblock frame-all grid-all stretch">
-<caption class="title">Table 17. Example of a logging record</caption>
+<caption class="title">Table 18. Example of a logging record</caption>
 <colgroup>
 <col style="width: 10%;">
 <col style="width: 90%;">
@@ -13693,7 +14033,7 @@ It applies to the source, alongside <code>format</code>, rather than within it.<
 The connector receives no value for it, and the field is <code>null</code> in the change event, so a missing flag looks like missing data rather than a configuration problem.</p>
 </div>
 <table class="tableblock frame-all grid-all stretch">
-<caption class="title">Table 18. OpenLogReplicator flags used by Debezium</caption>
+<caption class="title">Table 19. OpenLogReplicator flags used by Debezium</caption>
 <colgroup>
 <col style="width: 35%;">
 <col style="width: 15%;">
@@ -14631,7 +14971,7 @@ The XStream outbound server is a container root database (<code>CDB$ROOT</code>)
 
 <div id="toc-rightbar"></div>    <footer class="footer">
         <div class="wrapper">
-            <div class="copyright">Copyright &copy; 2026 Debezium Community (Rev: <span class="truncated"><a href="https://github.com/debezium/debezium/commit/ff4772a6117919b722e074af89b6c118a9d5951f">ff4772a6</a></span>)
+            <div class="copyright">Copyright &copy; 2026 Debezium Community (Rev: <span class="truncated"><a href="https://github.com/debezium/debezium/commit/121123d27b4a9897ef6b853ceeaecfc2455e6289">121123d2</a></span>)
             
         </div>
     </footer>
