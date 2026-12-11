@@ -59,6 +59,11 @@ task :antora_nav do
   generate_antora_nav
 end
 
+desc 'Rebuild only the documentation search index, from the Antora output already in _site'
+task :search_index do
+  build_search_index
+end
+
 desc 'Build only the Community Showcase slide decks from _showcase'
 task :showcase do
   build_showcase
@@ -68,6 +73,7 @@ desc 'Build and preview the site locally in development mode'
 task :preview do
   generate_antora_nav
   run_antora
+  build_search_index
   build_showcase
   clone_versions
   create_context7_files()
@@ -86,6 +92,7 @@ task :build, [:environment] do |task, args|
 
   generate_antora_nav
   run_antora
+  build_search_index
   build_showcase
   system 'bundle install'
   exit 1 unless $?.success?
@@ -216,6 +223,7 @@ ANTORA_NAV_PARTIAL = '_antora/supplemental_ui/partials/dbz-navbar.hbs'
 ANTORA_NAV_ICONS = {
   'chevron-down' => '<path d="M6 9l6 6 6-6"/>',
   'menu'         => '<path d="M3 6h18"/><path d="M3 12h18"/><path d="M3 18h18"/>',
+  'search'       => '<circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>',
   'sun'          => '<circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/>' \
                     '<path d="M4.9 4.9l1.4 1.4"/><path d="M17.7 17.7l1.4 1.4"/><path d="M2 12h2"/>' \
                     '<path d="M20 12h2"/><path d="M6.3 17.7l-1.4 1.4"/><path d="M19.1 4.9l-1.4 1.4"/>',
@@ -391,6 +399,15 @@ def generate_antora_nav()
 
   # -------------------------------------------------------------- right side
   out << '    <div class="dbz-nav__controls">'
+  # Documentation search, built by `build_search_index` and driven by
+  # js/dbz-search.js. Wide screens show a field-like button with the keyboard
+  # hint; narrow ones an icon. Without JavaScript it does nothing, so it starts
+  # hidden and the script reveals it.
+  out << %(      <button type="button" class="dbz-search-trigger" data-dbz-search-open hidden aria-label="Search the documentation" aria-keyshortcuts="/ Control+K Meta+K">)
+  out << %(        #{antora_nav_icon('search', 'dbz-icon')})
+  out << '        <span class="dbz-search-trigger__label">Search docs</span>'
+  out << '        <kbd class="dbz-search-trigger__key">/</kbd>'
+  out << '      </button>'
   out << %(      <a class="dbz-iconbtn dbz-nav__github" href="https://github.com/debezium" target="_blank" rel="noopener" aria-label="Debezium on GitHub">#{antora_nav_icon('github', 'dbz-icon')}</a>)
   out << '      <button type="button" class="dbz-iconbtn" data-dbz-theme-toggle aria-pressed="true" aria-label="Switch to light theme">'
   out << %(        <span class="dbz-theme-toggle__sun">#{antora_nav_icon('sun', 'dbz-icon')}</span>)
@@ -457,6 +474,53 @@ def run_antora()
     puts "Antora documentation created"
   else
     puts "Antora failed"
+    exit -1
+  end
+end
+
+# Build the documentation search index with Pagefind (vendored in _search).
+#
+# This runs straight after Antora, while _site/documentation holds exactly what
+# Antora wrote and nothing else: clone_versions has not yet copied stable,
+# devel and nightly into their numbered directories, so each page is indexed
+# once, under the URL Antora gave it. Indexing the copies too would list every
+# current-version result twice.
+#
+# A local build that skipped `rake clean` still has the copies from last time,
+# so they are removed first. clone_versions recreates them from scratch at the
+# end of the same run.
+#
+# The index is written to _site/documentation/pagefind, which Jekyll's
+# `keep_files: [documentation]` preserves. What is indexed, and how, is in
+# _search/index.mjs.
+def build_search_index()
+  require 'fileutils'
+  dir = '_search'
+
+  playbook = YAML.load_file($antora_config)
+  attributes = playbook['asciidoc']['attributes']
+  ref_dir = '_site/documentation/reference'
+  # Each copy is only removed when its source is there for clone_versions to
+  # copy again, matching the conditions clone_versions itself checks.
+  copies = { 'nightly' => '.', attributes['page-version-current'] => 'stable', attributes['page-version-devel'] => 'devel' }
+  copies.each do |copy, source|
+    next if copy.nil? || !File.directory?(File.join(ref_dir, source))
+    FileUtils.rm_rf(File.join(ref_dir, copy.to_s))
+  end
+
+  puts "Building documentation search index"
+  # yarn first, as for the showcase below: the build image has no npm.
+  if system("command -v yarn > /dev/null 2>&1")
+    build = "yarn install --non-interactive --frozen-lockfile && yarn index"
+  elsif system("command -v npm > /dev/null 2>&1")
+    build = "npm install --no-audit --no-fund && npm run index"
+  else
+    msg "Search index build failed: neither yarn nor npm is available", :warn
+    exit -1
+  end
+
+  unless system("cd #{dir} && #{build}")
+    msg "Search index build failed", :warn
     exit -1
   end
 end

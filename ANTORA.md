@@ -44,6 +44,24 @@ To regenerate the documentation by cloning the remote Debezium repository from G
 antora playbook.yml
 ```
 
+## Documentation search
+
+The search in the documentation's top bar (also opened with `/` or `Ctrl`/`Cmd`+`K`) is built with [Pagefind](https://pagefind.app). Pagefind indexes the generated HTML at build time and splits the index into small chunks, so the browser downloads only what a query needs, even with every documentation version in a single index.
+
+* `rake build` and `rake preview` build the index straight after Antora runs, with `build_search_index` in the Rakefile. The index is written to `_site/documentation/pagefind/`.
+* Pagefind is a yarn dependency pinned in `_search/package.json`. `_search/index.mjs` drives it through its Node API.
+* Only pages rendered by `partials/article.hbs` are indexed, because that partial is the only place that sets `data-pagefind-body`. The same element carries each page's version as a Pagefind filter, so results default to the version being read.
+* Pagefind's unit is the page, with links to headings, but much of the reference material here sits where no heading reaches. `index.mjs` therefore adds two more kinds of record, found by the markup Asciidoctor renders (the AsciiDoc lives in the main repository and cannot change here):
+  * **Entries**: every anchored property, metric, CLI command or schema field, in tables (`<a id="X"></a><a href="#X"><code>name</code></a>`) and in definition lists (MySQL and MariaDB). Listed under "Reference" and linked to the row. When a query looks like an identifier, entries are sorted shortest name first, because Pagefind's relevance ranks an exact name below longer names that repeat its parts.
+  * **Callouts**: admonitions, FAQ questions, and titled tables and examples. Shown under their page, ahead of its sections, and linked by id, or by text fragment (`#:~:text=`) when there is no id.
+* The dialog is `js/dbz-search.js` and `css/dbz-search.css` in `_antora/supplemental_ui`.
+
+After running Antora by hand as described above, rebuild the index from the `/site` directory:
+
+```
+rake search_index
+```
+
 ## Release process
 
 How the playbooks change for a release (which branches are built, and which versions are labelled stable and devel) is described with the rest of the release steps in [RELEASE_PROCESS.md](./RELEASE_PROCESS.md#the-antora-playbooks).
