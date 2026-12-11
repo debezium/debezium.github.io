@@ -3770,7 +3770,7 @@ When the alternative implementations are not available then the default ones are
 </div></div></td>
 <td class="tableblock halign-left valign-top"><div class="content"></div></td>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>An optional setting that controls the behavior of dynamic partition routing. There are three possible values:</p>
+<p>An optional setting that controls the behavior of dynamic partition routing. There are four possible values:</p>
 </div>
 <div class="ulist">
 <ul>
@@ -3782,6 +3782,9 @@ When the alternative implementations are not available then the default ones are
 </li>
 <li>
 <p><code>partitionid</code>: If the record&#8217;s partition ID is not null, events are batched and routed to the specified partition ID. Otherwise, round-robin routing is applied.</p>
+</li>
+<li>
+<p><code>keypartition</code>: If the record key is not null, it is used as the event&#8217;s partition key, and the sink uses it to choose the partition. Events for the same partition can share a batch even if their keys differ. If the record key is null, events are routed in the same way as for <code>default</code>. Before you use this value, see <a href="#debezium-server-azure-event-hubs-batching-by-partition">Batching events by partition</a>.</p>
 </li>
 </ul>
 </div>
@@ -3823,7 +3826,9 @@ When the alternative implementations are not available then the default ones are
 </div></div></td>
 <td class="tableblock halign-left valign-top"><div class="content"></div></td>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>Sets the maximum size for the batch of events, in bytes.</p>
+<p>Sets the maximum size for the batch of events, in bytes.
+This is a limit, not a target.
+The sink does not wait for a batch to fill before sending it.</p>
 </div></div></td>
 </tr>
 <tr>
@@ -3865,13 +3870,24 @@ When the alternative implementations are not available then the default ones are
 You can specify fixed partition IDs, partition keys, or the Partition Routing transformer to match the throughput and ordering requirements in your deployment.</p>
 </div>
 <div class="paragraph">
-<p>By default, when neither of the optional <a href="#partition-id"><code>debezium.sink.eventhubs.partitionid</code></a> or <a href="#partition-key"><code>debezium.sink.eventhubs.partitionkey</code></a> properties are defined, the EventHubs sink will send events round-robin to all available partitions.</p>
+<p>By default, when neither of the optional <a href="#partition-id"><code>debezium.sink.eventhubs.partitionid</code></a> or <a href="#partition-key"><code>debezium.sink.eventhubs.partitionkey</code></a> properties are defined, the EventHubs sink uses the record key as the partition key, and Event Hubs chooses the partition.
+If a record has no key, the sink uses the record&#8217;s partition ID.
+Only records that have neither a key nor a partition ID are sent round-robin to all available partitions.
+To change this behavior, set the <a href="#dynamic-partition-routing"><code>debezium.sink.eventhubs.dynamicpartitionrouting</code></a> property.</p>
+</div>
+<div class="paragraph">
+<p>Partition keys can have at most 128 characters.
+If a record key is longer, the sink fails when it uses that key as the partition key.
+JSON keys that include their schema can exceed this limit even if the key has only one field.
+To shorten them, set <code>debezium.format.key.schemas.enable=false</code>, or use the <a href="#hash-message-key-function"><code>debezium.sink.eventhubs.hashmessagekeyfunction</code></a> property.
+Either change results in different partition keys, so events for existing rows might move to other partitions.
+The <code>java</code> hash function can return the same value for different keys, so do not use it with compacted event hubs.</p>
 </div>
 <div class="paragraph">
 <p>You can enforce all messages to be sent to a single, fixed, partition by setting the <a href="#partition-id"><code>debezium.sink.eventhubs.partitionid</code></a> property. Alternatively, you can use the <a href="#partition-key"><code>debezium.sink.eventhubs.partitionkey</code></a> property to specify a fixed partition key that EventHubs will use to route all events to a specific partition.</p>
 </div>
 <div class="paragraph">
-<p>If you have more specific routing requirements you can use the <a href="../transformations/partition-routing.html" class="xref page">Partition Routing</a> transformer. Ensure that the number of partitions specified in the transformer&#8217;s <code>partition.topic.num</code> setting is equal or less to the number of partitions available in your EventHubs namespace, so that events cannot be routed to non-existing partition IDs. As an example, to route all events to 5 partitions based on their source schema name, you can set the following in your application.properties:</p>
+<p>If you have more specific routing requirements you can use the <a href="../transformations/partition-routing.html" class="xref page">Partition Routing</a> transformer. Ensure that the number of partitions specified in the transformer&#8217;s <code>partition.topic.num</code> setting is equal or less to the number of partitions available in your EventHubs namespace, so that events cannot be routed to non-existing partition IDs. Also set <code>debezium.sink.eventhubs.dynamicpartitionrouting</code> to <code>partitionid</code>. Otherwise, the sink ignores the partition set by the transformer for records that have a key. As an example, to route all events to 5 partitions based on their source schema name, you can set the following in your application.properties:</p>
 </div>
 <div class="listingblock">
 <div class="content">
@@ -3879,8 +3895,57 @@ You can specify fixed partition IDs, partition keys, or the Partition Routing tr
 debezium.transforms=PartitionRouter
 debezium.transforms.PartitionRouter.type=io.debezium.transforms.partitions.PartitionRouting
 debezium.transforms.PartitionRouter.partition.payload.fields=source.db
-debezium.transforms.PartitionRouter.partition.topic.num=5</code></pre>
+debezium.transforms.PartitionRouter.partition.topic.num=5
+# Uses the partition set by the transformer, even if the record has a key.
+debezium.sink.eventhubs.dynamicpartitionrouting=partitionid</code></pre>
 </div>
+</div>
+<div class="paragraph">
+<p>When you send events to a specific partition, by using either a partition ID or a partition key, sending fails if that partition is unavailable.
+Events that have neither can be sent to the remaining partitions instead.
+For more information, see <a href="https://learn.microsoft.com/azure/event-hubs/event-hubs-availability-and-consistency">Availability and consistency in Event Hubs</a>.</p>
+</div>
+</div>
+<div class="sect4">
+<h5 id="debezium-server-azure-event-hubs-batching-by-partition"><a class="anchor" href="#debezium-server-azure-event-hubs-batching-by-partition"></a>Batching events by partition</h5>
+<div class="paragraph">
+<p>With <code>default</code> and <code>key</code> routing, each batch contains events for only one record key.
+Each time the sink processes a group of records from the connector, it sends at least one batch for each different key, one batch at a time.
+If most records have different keys, batches are small and throughput is low.
+Increasing <a href="#max-batch-size"><code>debezium.sink.eventhubs.maxbatchsize</code></a> does not help, because events with different keys cannot share a batch.</p>
+</div>
+<div class="paragraph">
+<p>To batch events by partition instead, set <a href="#dynamic-partition-routing"><code>debezium.sink.eventhubs.dynamicpartitionrouting</code></a> to <code>keypartition</code>.
+Each event keeps its own partition key.
+If no batch reaches the size limit, the sink sends at most one batch for each partition, plus one for any records that have neither a key nor a partition ID.
+Small groups of records can still result in small batches, and frequently used keys can still overload a partition.</p>
+</div>
+<div class="admonitionblock important">
+<table>
+<tr>
+<td class="icon">
+<i class="fa icon-important" title="Important"></i>
+</td>
+<td class="content">
+<div class="paragraph">
+<p>With <code>keypartition</code>, the sink chooses partitions by using the same hash as the Azure SDK, but Event Hubs might place the same keys on different partitions.
+If you switch to or from <code>keypartition</code>, existing keys might move to other partitions, so events for the same key might be processed out of order.
+Do not switch an existing stream if you need to preserve the order of events for each key.</p>
+</div>
+<div class="paragraph">
+<p>Do not use <code>keypartition</code> with compacted event hubs.
+Batches that contain different keys have not been tested with <a href="https://learn.microsoft.com/azure/event-hubs/log-compaction">log compaction</a>.
+Also, if a key moves, its old value might remain on the previous partition.</p>
+</div>
+</td>
+</tr>
+</table>
+</div>
+<div class="paragraph">
+<p>Adding partitions to an event hub can also move existing keys and affect their order, whether Event Hubs or the sink chooses the partition.
+With <code>keypartition</code>, the sink checks the partitions each time it processes a group of records, and logs a warning if their number or order changes.
+Event Hubs and the sink might not start using new partitions at the same time.
+For more information, see <a href="https://learn.microsoft.com/azure/event-hubs/dynamically-add-partitions">Dynamically add partitions to an event hub</a>.</p>
 </div>
 </div>
 <div class="sect4">
@@ -5638,34 +5703,77 @@ Streams are great for large fan-outs, replay &amp; time travel, and large logs, 
 </tr>
 <tr>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p><a id="rabbitmqstream-host"></a><a href="#rabbitmqstream-host"><code>debezium.sink.rabbitmqstream.connection.host</code></a></p>
+<p><a id="rabbitmqstream-host"></a><a href="#rabbitmqstream-host"><code>debezium.sink.rabbitmqstream.host</code></a></p>
 </div></div></td>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>localhost</p>
+<p><code>localhost</code></p>
 </div></div></td>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>Host of RabbitMQ server.</p>
-</div></div></td>
-</tr>
-<tr>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p><a id="rabbitmqstream-port"></a><a href="#rabbitmqstream-port"><code>debezium.sink.rabbitmqstream.connection.port</code></a></p>
-</div></div></td>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>5552</p>
-</div></div></td>
-<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>Port of RabbitMQ Stream Protocol.</p>
+<p>Host of the RabbitMQ Stream broker.</p>
 </div></div></td>
 </tr>
 <tr>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p><a id="rabbitmqstream-connection"></a><a href="#rabbitmqstream-connection"><code>debezium.sink.rabbitmqstream.connection.*</code></a></p>
+<p><a id="rabbitmqstream-port"></a><a href="#rabbitmqstream-port"><code>debezium.sink.rabbitmqstream.port</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>5552</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>Port of the RabbitMQ Stream protocol.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="rabbitmqstream-username"></a><a href="#rabbitmqstream-username"><code>debezium.sink.rabbitmqstream.username</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>guest</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>User name for the connection to the RabbitMQ Stream broker.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="rabbitmqstream-password"></a><a href="#rabbitmqstream-password"><code>debezium.sink.rabbitmqstream.password</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>guest</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>Password for the connection to the RabbitMQ Stream broker.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="rabbitmqstream-virtual-host"></a><a href="#rabbitmqstream-virtual-host"><code>debezium.sink.rabbitmqstream.virtualHost</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>/</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>Virtual host for the connection to the RabbitMQ Stream broker.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="rabbitmqstream-connection-host"></a><a href="#rabbitmqstream-connection-host"><code>debezium.sink.rabbitmqstream.connection.host</code></a></p>
 </div></div></td>
 <td class="tableblock halign-left valign-top"><div class="content"></div></td>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>The RabbitMQ module supports pass-through configuration.
-The connection <a href="https://github.com/rabbitmq/rabbitmq-java-client/blob/main/src/main/java/com/rabbitmq/client/ConnectionFactoryConfigurator.java">configuration properties</a> are passed to the RabbitMQ client with the prefix removed.</p>
+<p>Deprecated host of the RabbitMQ Stream broker.
+Use <code>host</code> instead.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="rabbitmqstream-connection-port"></a><a href="#rabbitmqstream-connection-port"><code>debezium.sink.rabbitmqstream.connection.port</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>Deprecated port of the RabbitMQ Stream protocol.
+Use <code>port</code> instead.</p>
 </div></div></td>
 </tr>
 <tr>
@@ -5772,13 +5880,295 @@ Defaults to <code>false</code> to preserve behavior for existing deployments tha
 </tr>
 <tr>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p><a id="rabbitmqstream-ack-timeout"></a><a href="#rabbitmqstream-ack-timeout"><code>debezium.sink.rabbitmqstream.ackTimeout</code></a></p>
+<p><a id="rabbitmqstream-rpc-timeout"></a><a href="#rabbitmqstream-rpc-timeout"><code>debezium.sink.rabbitmqstream.rpcTimeout</code></a></p>
 </div></div></td>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>30000</p>
+<p><code>10</code></p>
 </div></div></td>
 <td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
-<p>Defines the maximum time in milliseconds to wait a confirm from the broker after publishing a message.</p>
+<p>Timeout in seconds for a remote procedure call to the broker.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="rabbitmqstream-requested-heartbeat"></a><a href="#rabbitmqstream-requested-heartbeat"><code>debezium.sink.rabbitmqstream.requestedHeartbeat</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>60</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>Requested heartbeat interval in seconds.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="rabbitmqstream-requested-max-frame-size"></a><a href="#rabbitmqstream-requested-max-frame-size"><code>debezium.sink.rabbitmqstream.requestedMaxFrameSize</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>0</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>Requested maximum frame size in bytes.
+A value of <code>0</code> lets the client use the broker default.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="rabbitmqstream-max-producers-by-connection"></a><a href="#rabbitmqstream-max-producers-by-connection"><code>debezium.sink.rabbitmqstream.maxProducersByConnection</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>256</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>Maximum number of producers for each connection.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="rabbitmqstream-max-tracking-consumers-by-connection"></a><a href="#rabbitmqstream-max-tracking-consumers-by-connection"><code>debezium.sink.rabbitmqstream.maxTrackingConsumersByConnection</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>50</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>Maximum number of tracking consumers for each connection.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="rabbitmqstream-max-consumers-by-connection"></a><a href="#rabbitmqstream-max-consumers-by-connection"><code>debezium.sink.rabbitmqstream.maxConsumersByConnection</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>256</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>Maximum number of consumers for each connection.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="rabbitmqstream-id"></a><a href="#rabbitmqstream-id"><code>debezium.sink.rabbitmqstream.id</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>rabbitmq-stream</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>Client identifier for the connection to the broker.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="rabbitmqstream-lazy-initialization"></a><a href="#rabbitmqstream-lazy-initialization"><code>debezium.sink.rabbitmqstream.lazyInitialization</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>false</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>Defers the connection to the broker until the first use.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="rabbitmqstream-force-leader-for-producers"></a><a href="#rabbitmqstream-force-leader-for-producers"><code>debezium.sink.rabbitmqstream.forceLeaderForProducers</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>false</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>Forces producers to connect to the stream leader node.
+Set this property to <code>true</code> when a load balancer is in front of the cluster.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="rabbitmqstream-locator-connection-count"></a><a href="#rabbitmqstream-locator-connection-count"><code>debezium.sink.rabbitmqstream.locatorConnectionCount</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>1</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>Number of locator connections to use.
+A locator connection gets metadata about streams and nodes.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="rabbitmqstream-client-property"></a><a href="#rabbitmqstream-client-property"><code>debezium.sink.rabbitmqstream.clientProperty.*</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>Custom client properties for the connection to the broker.
+The broker shows these properties, for example in the management interface.
+The client sends each property with the prefix removed, so <code>clientProperty.connection_name=debezium</code> sends the property <code>connection_name</code> with the value <code>debezium</code>.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="rabbitmqstream-stream"></a><a href="#rabbitmqstream-stream"><code>debezium.sink.rabbitmqstream.stream</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>Name of the target stream.
+If you do not set this property, the sink maps the event destination to the stream name.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="rabbitmqstream-stream-max-age"></a><a href="#rabbitmqstream-stream-max-age"><code>debezium.sink.rabbitmqstream.stream.maxAge</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>Maximum age of the messages in a stream, as an ISO-8601 duration, for example <code>PT6H</code> for six hours.
+The sink applies this property when it creates a stream.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="rabbitmqstream-stream-max-length"></a><a href="#rabbitmqstream-stream-max-length"><code>debezium.sink.rabbitmqstream.stream.maxLength</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>Maximum size of a stream in bytes, for example <code>1GB</code>.
+The sink applies this property when it creates a stream.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="rabbitmqstream-stream-max-segment-size"></a><a href="#rabbitmqstream-stream-max-segment-size"><code>debezium.sink.rabbitmqstream.stream.maxSegmentSize</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>Maximum size of a stream segment in bytes, for example <code>500MB</code>.
+The sink applies this property when it creates a stream.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="rabbitmqstream-super-stream-enable"></a><a href="#rabbitmqstream-super-stream-enable"><code>debezium.sink.rabbitmqstream.superStream.enable</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>false</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>Enables super stream support.
+A super stream is a logical stream that the broker partitions into several streams.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="rabbitmqstream-super-stream-partitions"></a><a href="#rabbitmqstream-super-stream-partitions"><code>debezium.sink.rabbitmqstream.superStream.partitions</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>3</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>Number of partitions for a super stream.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="rabbitmqstream-super-stream-binding-keys"></a><a href="#rabbitmqstream-super-stream-binding-keys"><code>debezium.sink.rabbitmqstream.superStream.bindingKeys</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>Comma-separated list of binding keys for a super stream.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="rabbitmqstream-producer-name"></a><a href="#rabbitmqstream-producer-name"><code>debezium.sink.rabbitmqstream.producer.name</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>Name of the producer.
+A named producer gets message deduplication from the broker.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="rabbitmqstream-producer-filter-value"></a><a href="#rabbitmqstream-producer-filter-value"><code>debezium.sink.rabbitmqstream.producer.filterValue</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>Name of the message application property that the producer uses as the filter value.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="rabbitmqstream-producer-batch-size"></a><a href="#rabbitmqstream-producer-batch-size"><code>debezium.sink.rabbitmqstream.producer.batchSize</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>100</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>Number of messages in a producer batch.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="rabbitmqstream-producer-sub-entry-size"></a><a href="#rabbitmqstream-producer-sub-entry-size"><code>debezium.sink.rabbitmqstream.producer.subEntrySize</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>1</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>Number of messages in a sub-entry.
+A sub-entry groups several messages into one slot of a batch.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="rabbitmqstream-producer-max-unconfirmed-messages"></a><a href="#rabbitmqstream-producer-max-unconfirmed-messages"><code>debezium.sink.rabbitmqstream.producer.maxUnconfirmedMessages</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>10000</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>Maximum number of unconfirmed messages for a producer.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="rabbitmqstream-producer-batch-publishing-delay"></a><a href="#rabbitmqstream-producer-batch-publishing-delay"><code>debezium.sink.rabbitmqstream.producer.batchPublishingDelay</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>100</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>Delay in milliseconds before the producer sends a batch.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="rabbitmqstream-producer-confirm-timeout"></a><a href="#rabbitmqstream-producer-confirm-timeout"><code>debezium.sink.rabbitmqstream.producer.confirmTimeout</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>30</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>Timeout in seconds for a message confirmation from the broker.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="rabbitmqstream-producer-enqueue-timeout"></a><a href="#rabbitmqstream-producer-enqueue-timeout"><code>debezium.sink.rabbitmqstream.producer.enqueueTimeout</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>10</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>Timeout in seconds to add a message to the producer queue when the number of unconfirmed messages is at the maximum.</p>
+</div></div></td>
+</tr>
+<tr>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><a id="rabbitmqstream-batch-confirm-timeout"></a><a href="#rabbitmqstream-batch-confirm-timeout"><code>debezium.sink.rabbitmqstream.batchConfirmTimeout</code></a></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p><code>30</code></p>
+</div></div></td>
+<td class="tableblock halign-left valign-top"><div class="content"><div class="paragraph">
+<p>Timeout in seconds to wait for the confirmation of a full batch of events.</p>
 </div></div></td>
 </tr>
 <tr>
@@ -8293,7 +8683,7 @@ Typical examples are fine tuning of the target client setup, the destination nam
 
 <div id="toc-rightbar"></div>    <footer class="footer">
         <div class="wrapper">
-            <div class="copyright">Copyright &copy; 2026 Debezium Community (Rev: <span class="truncated"><a href="https://github.com/debezium/debezium/commit/1505faabe2e560782126cb73082fc9d005863388">1505faab</a></span>)
+            <div class="copyright">Copyright &copy; 2026 Debezium Community (Rev: <span class="truncated"><a href="https://github.com/debezium/debezium/commit/9116300f0535d3e4c58a40583139376595bdeada">9116300f</a></span>)
             
         </div>
     </footer>
