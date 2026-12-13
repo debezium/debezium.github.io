@@ -5,9 +5,11 @@
    Antora has written the documentation into _site/documentation and before
    Jekyll runs and clone_versions copies stable, devel and nightly.
 
-   Three kinds of record go into one index. Entries and callouts carry a
-   `kind` filter and pages carry none, because the page's version already
-   fills the one inline filter Pagefind reads from article.hbs:
+   Three kinds of record, in two indexes (see REFERENCE_FRAGMENTS for why):
+   pages in /documentation/pagefind/, entries and callouts in
+   /documentation/pagefind-reference/. Entries and callouts carry a `kind`
+   filter and pages carry none, because the page's version already fills the
+   one inline filter Pagefind reads from article.hbs:
 
    page   Every Antora page, read from the HTML. Only pages carrying
           data-pagefind-body are indexed, and partials/article.hbs is the only
@@ -57,6 +59,7 @@ import { join, relative, sep } from 'node:path';
 const SITE = '../_site';
 const DOCS = join(SITE, 'documentation');
 const OUTPUT = join(DOCS, 'pagefind');
+const REFERENCE_OUTPUT = join(DOCS, 'pagefind-reference');
 
 // Entry descriptions beyond this are cut at a word boundary. The name is what
 // people search for; the first sentences are there for context and to let
@@ -286,7 +289,23 @@ function recordsOf(file) {
   return records;
 }
 
-const { errors, index } = await pagefind.createIndex({
+// Two indexes, which the dialog merges into one search (mergeIndex).
+//
+// Pagefind writes one fragment file per record, holding the text shown for
+// it. That is fine for pages, but every documentation version adds about
+// 3,900 entries and callouts, which on their own came to some 33,000 files
+// across the site. `maxFragments` bundles fragments into shared files, but it
+// groups them blindly: in a single index a lookup for one 300-byte property
+// would download a bundle holding whole pages, among them Oracle's at 100 KB.
+// Kept apart, pages stay one file each, and the reference records, all of
+// them small, bundle into a fixed number of small files.
+//
+// Both indexes cover every documentation version. The bundle count is
+// therefore a total, not per version: about 30 records, roughly 10 KB, per
+// bundle with twelve versions built.
+const REFERENCE_FRAGMENTS = 1000;
+
+const config = {
   forceLanguage: 'en',
   // Debezium property names are dotted and hyphenated (snapshot.mode,
   // max-batch-size). Keeping these inside a word lets a full name match
@@ -299,25 +318,33 @@ const { errors, index } = await pagefind.createIndex({
     // old page and is not what anybody is searching for.
     '.version-banner',
   ],
-});
-fail('creating the index', errors);
+};
 
-const pages = await index.addDirectory({ path: SITE, glob: 'documentation/**/*.html' });
+const pagesIndex = await pagefind.createIndex(config);
+fail('creating the page index', pagesIndex.errors);
+const referenceIndex = await pagefind.createIndex({ ...config, maxFragments: REFERENCE_FRAGMENTS });
+fail('creating the reference index', referenceIndex.errors);
+
+const pages = await pagesIndex.index.addDirectory({ path: SITE, glob: 'documentation/**/*.html' });
 fail('indexing pages', pages.errors);
 
 const counts = { entry: 0, callout: 0 };
 for (const file of htmlFiles(DOCS)) {
   for (const record of recordsOf(file)) {
-    const added = await index.addCustomRecord(record);
+    const added = await referenceIndex.index.addCustomRecord(record);
     fail(`indexing ${record.url}`, added.errors);
     counts[record.filters.kind[0]]++;
   }
 }
 
 // Fragments from a previous build would otherwise linger beside the new ones.
-rmSync(OUTPUT, { recursive: true, force: true });
-const written = await index.writeFiles({ outputPath: OUTPUT });
-fail('writing the index', written.errors);
+for (const [index, output] of [[pagesIndex.index, OUTPUT], [referenceIndex.index, REFERENCE_OUTPUT]]) {
+  rmSync(output, { recursive: true, force: true });
+  const written = await index.writeFiles({ outputPath: output });
+  fail(`writing ${output}`, written.errors);
+}
 
-console.log(`Search index: ${pages.page_count} pages, ${counts.entry} entries and ${counts.callout} callouts written to ${OUTPUT}`);
+const files = (dir) => readdirSync(dir, { recursive: true, withFileTypes: true }).filter((d) => d.isFile()).length;
+console.log(`Search index: ${pages.page_count} pages in ${OUTPUT} (${files(OUTPUT)} files), ` +
+  `${counts.entry} entries and ${counts.callout} callouts in ${REFERENCE_OUTPUT} (${files(REFERENCE_OUTPUT)} files)`);
 await pagefind.close();

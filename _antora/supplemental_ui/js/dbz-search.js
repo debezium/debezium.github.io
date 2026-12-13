@@ -1,8 +1,9 @@
 /* ==========================================================================
    Debezium documentation search
    --------------------------------------------------------------------------
-   A search dialog over the Pagefind index that `build_search_index` in the
-   Rakefile writes to /documentation/pagefind/. Pagefind splits the index into
+   A search dialog over the Pagefind indexes that `build_search_index` in the
+   Rakefile writes to /documentation/pagefind/ (pages) and
+   /documentation/pagefind-reference/ (entries and callouts), merged here. Pagefind splits the index into
    small chunks and the browser fetches only the ones a query needs, so search
    costs nothing until it is opened and stays light with every documentation
    version in one index.
@@ -35,6 +36,7 @@
   'use strict';
 
   var PAGEFIND_URL = '/documentation/pagefind/pagefind.js';
+  var REFERENCE_URL = '/documentation/pagefind-reference/';
   var ALL = '';               // version picker value meaning "every version"
   var PAGE_SIZE = 10;         // pages rendered per "Show more"
   var SUB_RESULTS = 3;        // section links shown under each page
@@ -73,6 +75,11 @@
         // default it prefixes them with the bundle's parent directory,
         // /documentation/, which would double that segment.
         return pagefind.options({ baseUrl: '/', excerptLength: 24 }).then(function () {
+          // Entries and callouts live in an index of their own, so their
+          // small records can be bundled without dragging whole pages along
+          // (see _search/index.mjs). Merged, the two search as one.
+          return pagefind.mergeIndex(REFERENCE_URL, { baseUrl: '/' });
+        }).then(function () {
           return pagefind.init();
         });
       });
@@ -332,9 +339,12 @@
             return;
           }
           var parts = [];
-          if (entryResponse.results.length) {
-            parts.push(entryResponse.results.length === 1 ? '1 reference entry'
-              : entryResponse.results.length + ' reference entries');
+          // Count what can be shown. Only the best ENTRY_POOL matches are
+          // loaded and ranked, so beyond that the figure is a floor.
+          if (entries.length) {
+            var more = entryResponse.results.length > entries.length ? '+' : '';
+            parts.push(entries.length === 1 && !more ? '1 reference entry'
+              : entries.length + more + ' reference entries');
           }
           if (pages.length) parts.push(pages.length === 1 ? '1 page' : pages.length + ' pages');
           status.textContent = parts.join(', ');

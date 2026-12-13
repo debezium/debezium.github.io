@@ -62,6 +62,9 @@ end
 desc 'Rebuild only the documentation search index, from the Antora output already in _site'
 task :search_index do
   build_search_index
+  # build_search_index removes the numbered, stable-alias and nightly copies
+  # so they are not indexed twice; put them back, as `build` and `preview` do.
+  clone_versions
 end
 
 desc 'Build only the Community Showcase slide decks from _showcase'
@@ -487,10 +490,12 @@ end
 # current-version result twice.
 #
 # A local build that skipped `rake clean` still has the copies from last time,
-# so they are removed first. clone_versions recreates them from scratch at the
-# end of the same run.
+# so they are removed first. Every caller must therefore run clone_versions
+# afterwards to recreate them: `build` and `preview` do so later in the same
+# run, and the `search_index` task straight after.
 #
-# The index is written to _site/documentation/pagefind, which Jekyll's
+# The indexes are written to _site/documentation/pagefind and
+# _site/documentation/pagefind-reference, which Jekyll's
 # `keep_files: [documentation]` preserves. What is indexed, and how, is in
 # _search/index.mjs.
 def build_search_index()

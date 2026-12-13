@@ -48,7 +48,7 @@ antora playbook.yml
 
 The search in the documentation's top bar (also opened with `/` or `Ctrl`/`Cmd`+`K`) is built with [Pagefind](https://pagefind.app). Pagefind indexes the generated HTML at build time and splits the index into small chunks, so the browser downloads only what a query needs, even with every documentation version in a single index.
 
-* `rake build` and `rake preview` build the index straight after Antora runs, with `build_search_index` in the Rakefile. The index is written to `_site/documentation/pagefind/`.
+* `rake build` and `rake preview` build the index straight after Antora runs, with `build_search_index` in the Rakefile. It writes two indexes, which the dialog merges: pages to `_site/documentation/pagefind/`, and property entries and callouts to `_site/documentation/pagefind-reference/`. The second is bundled into a fixed number of files, since one file per record would add thousands of files per documentation version.
 * Pagefind is a yarn dependency pinned in `_search/package.json`. `_search/index.mjs` drives it through its Node API.
 * Only pages rendered by `partials/article.hbs` are indexed, because that partial is the only place that sets `data-pagefind-body`. The same element carries each page's version as a Pagefind filter, so results default to the version being read.
 * Pagefind's unit is the page, with links to headings, but much of the reference material here sits where no heading reaches. `index.mjs` therefore adds two more kinds of record, found by the markup Asciidoctor renders (the AsciiDoc lives in the main repository and cannot change here):
@@ -56,7 +56,8 @@ The search in the documentation's top bar (also opened with `/` or `Ctrl`/`Cmd`+
   * **Callouts**: admonitions, FAQ questions, and titled tables and examples. Shown under their page, ahead of its sections, and linked by id, or by text fragment (`#:~:text=`) when there is no id.
 * The dialog is `js/dbz-search.js` and `css/dbz-search.css` in `_antora/supplemental_ui`.
 
-After running Antora by hand as described above, rebuild the index from the `/site` directory:
+After running Antora by hand as described above, rebuild the index from the `/site` directory. 
+This also recreates the numbered and `nightly` copies of the documentation that indexing removes, as `rake build` does:
 
 ```
 rake search_index
