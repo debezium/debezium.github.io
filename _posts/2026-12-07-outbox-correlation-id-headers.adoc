@@ -1,0 +1,84 @@
+---
+layout: post
+title: Keep a correlation ID in Debezium outbox headers
+date: 2026-12-07
+tags: [outbox, kafka, postgres]
+author: zhangbo
+---
+
+A media import worker can accept a request, finish it asynchronously, and publish the result for several consumers. When a consumer reports a problem, the team needs to trace the original request even if the current payload has been reprocessed or delivered more than once.
+
+The Outbox Event Router can copy a correlation ID from the outbox row to the Kafka record header. Consumers that already read the event value can use the same value shape. Consumers that log or trace the import can opt into reading the header.
+
+I maintain EasyDown. The https://easydown.org/docs/en/api[EasyDown API documentation] describes the type of upstream media lookup behind this example. The table below defines a separate application event with synthetic data.
+
++++<!-- more -->+++
+
+== Give each identifier one job
+
+* Use the event ID to identify an individual outbox event and support deduplication. Debezium puts it in the `id` header.
+* Use `aggregateid` for the media record identifier. It becomes the Kafka message key, which lets Kafka partition records for the same aggregate consistently.
+* Use `correlation_id` to relate all events for the same logical import. It may occur in more than one event.
+
+This is an insert-only outbox table. Write the media state update and the outbox insert in the same application transaction. This example shows only the outbox side, with a small, stable event value.
+
+[source,sql]
+----
+CREATE TABLE public.outbox (
+    id UUID PRIMARY KEY,
+    aggregatetype TEXT NOT NULL,
+    aggregateid TEXT NOT NULL,
+    type TEXT NOT NULL,
+    payload JSONB NOT NULL,
+    correlation_id TEXT NOT NULL
+);
+
+INSERT INTO public.outbox
+    (id, aggregatetype, aggregateid, type, payload, correlation_id)
+VALUES
+    ('06add50f-1a8e-4f66-b56c-080273f6904d', 'media', 'media-42',
+     'MediaReady', '{"media_id":"media-42","status":"ready"}', 'request-17');
+----
+
+Use an opaque ID. Downstream systems may retain or log Kafka headers, so keep authorization credentials, signed asset URLs and user-provided free text outside them.
+
+== Select the outbox records and place the header
+
+For an existing PostgreSQL connector with the topic prefix `media`, the change record for `public.outbox` arrives at the transform on `media.public.outbox`. If the connector also captures other tables or emits heartbeat records, apply the Outbox Event Router only to that input topic. If your connector already has transforms and predicates, add these aliases in the appropriate order.
+
+[source,properties]
+----
+transforms=outbox
+transforms.outbox.type=io.debezium.transforms.outbox.EventRouter
+transforms.outbox.table.fields.additional.placement=correlation_id:header:correlation-id
+transforms.outbox.predicate=IsMediaOutbox
+
+predicates=IsMediaOutbox
+predicates.IsMediaOutbox.type=org.apache.kafka.connect.transforms.predicates.TopicNameMatches
+predicates.IsMediaOutbox.pattern=media[.]public[.]outbox
+----
+
+The predicate sees the topic before this transform runs. The default route uses `aggregatetype` and emits this row to `outbox.event.media`. The additional placement instruction has three fields. `correlation_id` names the database column, `header` selects the placement, and `correlation-id` is the name consumers will read.
+
+If the topic and connector are already deployed, add the column first and ensure that rows written during the rollout have a value before enabling the transform. Keep topic routing, the record converter, and the payload expansion setting fixed while you validate the header. The configured converter determines the wire encoding.
+
+== Verify the change at the record boundary
+
+I ran the actual Event Router from Debezium 3.4.0.Final with Kafka Connect 4.1.1 against an in-memory change record. The Java test asserted the routed topic, key, event ID header, correlation header, and unchanged Connect record value.
+
+[cols="1,2,2",options="header"]
+|===
+|Placement |Kafka Connect header |Kafka Connect value
+
+|`correlation_id:header:correlation-id`
+|`correlation-id=request-17`
+|The original payload value
+
+|`correlation_id:envelope:correlation_id`
+|The default event ID header
+|A structure with `payload` and `correlation_id` fields
+|===
+
+On a development connector, read the first real event with the same consumer and converters your application uses. Compare the key and decoded value to the previous contract, then check that the new header is visible through any bridge or sink in between. A sink can drop headers even when the connector emits them correctly.
+
+Choose envelope placement when your consumer only supports the message value and you control a schema migration. If your existing consumers expect the payload directly and your transport preserves headers, header placement keeps the correlation ID available without changing that payload contract.
