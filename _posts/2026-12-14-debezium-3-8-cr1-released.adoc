@@ -1,0 +1,322 @@
+---
+layout: post
+title:  Debezium 3.8.0.CR1 Released
+date:   2026-12-14
+tags:   [ releases, mongodb, mysql, mariadb, postgres, sqlserver, cassandra, oracle, db2, vitess, outbox, spanner, jdbc, informix, ibmi, cockroachdb, yashandb, ingres, tidb, milvus, sqlite, cli, elasticsearch ]
+author: ccranfor
+extraClasses: release-v2
+image: /assets/images/2026-12-14-debezium-3-8-cr1-released/social-card.png
+twitter_image: /assets/images/2026-12-14-debezium-3-8-cr1-released/social-card.png
+---
+
+With the holidays just around the corner, we're pleased to announce **Debezium 3.8.0.CR1**, the first candidate release of the 3.8 series.
+
+This release adds support for SQL Server 2025 and brings sign-in and role-based permissions to the Debezium Platform.
+It also improves the reliability of the Oracle, IBM i, and CockroachDB connectors.
+There are breaking changes for the JDBC sink and the IBM i connector.
+
+Read on for the full details!
+
++++<!-- more -->+++
+
+* link:#breaking-changes[Breaking changes]
+* link:#new-features-and-improvements[New features and improvements]
+* link:#other-changes[Other changes]
+
+[id="breaking-changes"]
+== Breaking changes
+
+With any new release of software, there can be breaking changes.
+This release is no exception, so let's discuss the major changes you should be aware of before upgrading to **Debezium 3.8.0.CR1**
+
+=== Debezium JDBC sink
+
+==== Legacy mode has been removed
+
+Since Debezium 3.8.0.Alpha1, the JDBC sink connector uses the shared sink framework by default.
+The previous buffering and write path remained available as a temporary fallback.
+That legacy mode has now been removed, and the connector always uses the sink framework.
+
+Two configuration properties were removed along with it, and the connector ignores them if they are still set:
+
+* `internal.enable.sces`, which switched back to the legacy mode.
+* `use.reduction.buffer`, which is replaced by `buffer.mode`.
+
+We recommend removing both properties from your connector configuration.
+If you are upgrading from Debezium 3.7 or earlier, please also review the `buffer.mode` property.
+Its default, `deduplication`, writes only the most recent event for each key in a batch, as `use.reduction.buffer=true` did before.
+If you relied on the earlier default, where every event is written, we recommend setting `buffer.mode` to `passthrough`.
+
+This change also fixes a problem in the sink framework that could lose data.
+After a failed write, the connector could commit offsets for records that it had never written.
+It now refuses to write or commit anything further until the task is restarted, so those records are read again.
+In addition, `batch.size` must now be greater than `0`, and the connector also respects it when it flushes the remaining records before an offset commit.
+These corrections also apply to the MongoDB sink connector.
+(https://github.com/debezium/dbz/issues/3306[dbz#3306])
+
+[source,properties]
+----
+# Write every event, as with the former use.reduction.buffer=false
+buffer.mode=passthrough
+----
+
+=== Debezium for IBMi
+
+==== Relative record number in the source block
+
+Change events now include the relative record number (RRN) of the changed row, in the new `rrn` field of the `source` block.
+The RRN identifies a row by its position in the table.
+This makes it possible to track changes to individual rows in tables that have no primary key or that contain duplicate rows.
+
+The new field is an optional string, and it changes the schema of the `source` block.
+If you use a schema registry with strict compatibility rules, the new schema version might be rejected.
+We recommend checking the compatibility settings of your registry before upgrading.
+(https://github.com/debezium/dbz/issues/1795[dbz#1795])
+
+[id="new-features-and-improvements"]
+== New Features and Improvements
+
+The following covers all new features and improvements, grouped by connector component area.
+
+[cols="25%,25%,25%,25%"]
+|===
+|link:#new-features-and-improvements-debezium-core[Debezium Core]
+|link:#new-features-and-improvements-debezium-sqlserver[Debezium for SQL Server]
+|link:#new-features-and-improvements-debezium-platform[Debezium Platform]
+|link:#new-features-and-improvements-debezium-server[Debezium Server]
+
+|link:#new-features-and-improvements-debezium-cli[Debezium CLI]
+|link:#new-features-and-improvements-debezium-cockroachdb[Debezium for CockroachDB]
+|
+|
+
+|===
+
+[id="new-features-and-improvements-debezium-core"]
+=== Debezium Core
+
+==== Gemini support in the AI decision transform
+
+The `DecisionToHeaders` transform, introduced in 3.8.0.Beta1, asks an AI decision service questions about each change event and writes the answers to the record headers.
+It can now use Google's Gemini Decisions API, in addition to the hosted Jev service and a self-hosted Kev server.
+The questions are configured in the same way for every provider, so you can switch providers without rewriting them.
+
+The providers are now packaged as separate plug-ins.
+Gemini support is in `debezium-ai-decision-google`, while Jev and Kev support moved from `debezium-ai-jev` to `debezium-ai-decision-jev`.
+If you installed the Beta1 plug-in, we recommend replacing it with the plug-in for your provider.
+
+As with the other providers, please be aware that the selected fields of every event are sent to the decision service.
+The following example classifies each product change by its name and description.
+(https://github.com/debezium/dbz/issues/3288[dbz#3288])
+
+[source,properties]
+----
+transforms=decision
+transforms.decision.type=io.debezium.ai.decision.DecisionToHeaders
+transforms.decision.decision.provider=google
+transforms.decision.google.api.key=${file:/secrets/google.properties:api.key}
+transforms.decision.state.fields=after.name,after.description
+transforms.decision.questions=category
+transforms.decision.questions.category.type=choice
+transforms.decision.questions.category.instructions=Which team should handle this product change?
+transforms.decision.questions.category.criteria.MARKETING=Promotion and positioning
+transforms.decision.questions.category.criteria.SHIPPING=Logistics and delivery
+transforms.decision.questions.category.criteria.SAFETY=Hazards and recalls
+----
+
+==== Neo4j converter supports the Neo4j 6.x source connector
+
+The `Neo4jDebeziumConverter` transform turns events from the Neo4j Kafka source connector into Debezium change events.
+It now supports version 6.x of that connector, which describes the keys of nodes and relationships in a different layout.
+Events from version 5.x are still supported.
+
+This matters if you run Kafka 4.4, the version that Debezium 3.8 is built against.
+The Neo4j source connector 5.5.4 does not start on Kafka 4.4, so we recommend using version 6.1 there.
+(https://github.com/debezium/dbz/issues/3310[dbz#3310])
+
+[id="new-features-and-improvements-debezium-sqlserver"]
+=== Debezium for SQL Server
+
+==== Support for SQL Server 2025
+
+Debezium now supports SQL Server 2025.
+The connector's integration tests run against this version, so you can include it in your database upgrade plans.
+(https://github.com/debezium/dbz/issues/2589[dbz#2589])
+
+==== Command ID in the source block
+
+When an update changes a primary key, the connector emits a _delete_ event for the old key and a _create_ event for the new one.
+In the default `direct` query mode, both events could carry the same `commit_lsn`, `change_lsn`, and `event_serial_no`.
+Consumers that order events by these fields had no way to tell which event came last.
+
+The `source` block now includes a `command_id` field with the value of SQL Server's `+__$command_id+` column.
+For such a pair of events, the _delete_ event has the lower value.
+The field is `null` for snapshot events.
+
+Please be aware that this adds an optional field to the schema of the `source` block.
+If your schema registry enforces strict compatibility rules, we recommend checking its settings before upgrading.
+(https://github.com/debezium/dbz/issues/3284[dbz#3284])
+
+[id="new-features-and-improvements-debezium-platform"]
+=== Debezium Platform
+
+==== Sign-in and role-based permissions
+
+The Debezium Platform now supports identity and access management through an OpenID Connect provider, such as Keycloak.
+Users sign in to the web interface with their existing account, and their roles determine what they can see and change.
+Actions that a user is not allowed to perform are disabled in the interface, and the platform also enforces the permissions on every API request.
+
+Four roles are available by default, and you can map the roles of your identity provider to your own sets of permissions instead:
+
+* `dmp-admin` has every permission.
+* `dmp-editor` can read everything and manage pipelines and their resources, but cannot change vaults or alerts.
+* `dmp-operator` can operate pipelines and read their logs, but cannot change any configuration.
+* `dmp-viewer` has read-only access, without access to vaults or pipeline logs.
+
+The feature is disabled by default.
+The following Helm values enable it for both the web interface and the API.
+The `stage` client is a public client for the browser, and every client that calls the API needs the configured audience in its access tokens.
+(https://github.com/debezium/dbz/issues/33[dbz#33], https://github.com/debezium/dbz/issues/3003[dbz#3003], https://github.com/debezium/dbz/issues/3193[dbz#3193])
+
+[source,yaml]
+----
+stage:
+  oidc:
+    issuer: https://keycloak.example.com/realms/dmp
+    clientId: stage
+conductor:
+  security:
+    enabled: true
+    internalCredential:
+      existingSecret: conductor-internal-credential
+  oidc:
+    authServerUrl: https://keycloak.example.com/realms/dmp
+    audience: conductor
+----
+
+The `existingSecret` value names a Kubernetes secret with a `secret` key.
+The platform uses it to authenticate the snapshot notifications that it receives from Debezium Server.
+If you already have pipelines running, we recommend configuring this secret first, and enabling security once all pipelines have been restarted with it.
+
+If you already use the OIDC token authentication that was added in Debezium 3.7, please be aware of the following when upgrading:
+
+* `conductor.oidc.enabled` is deprecated. We recommend using `conductor.security.enabled` instead.
+* `conductor.oidc.audience` is now required.
+* `conductor.oidc.apiPolicy` is no longer available. A valid token alone no longer grants access, so users also need a role that is mapped to permissions.
+
+[id="new-features-and-improvements-debezium-server"]
+=== Debezium Server
+
+==== Smaller runtime base image
+
+The Debezium Server container image is now based on the UBI 8 OpenJDK 21 runtime image, rather than the full OpenJDK image.
+The image no longer ships development tools that Debezium Server does not need, which reduces the number of packages that security scanners report.
+The Java version and the user that runs the server stay the same.
+
+If you build your own image on top of this one and need JDK tools such as `javac`, we recommend running those steps in a separate build stage.
+(https://github.com/debezium/dbz/issues/2427[dbz#2427])
+
+[id="new-features-and-improvements-debezium-cli"]
+=== Debezium CLI
+
+==== Sign in to a secured Debezium Platform
+
+The Debezium CLI can now sign in to a Debezium Platform that requires authentication.
+It uses the OAuth 2.0 device authorization flow: the CLI prints a URL and a code, and you approve the request in a browser.
+This also works on remote machines that have no browser of their own.
+
+The CLI then keeps you signed in and adds your credentials to its requests to the platform.
+You can store sessions for several platforms at the same time.
+A platform without authentication continues to work as before.
+
+Please be aware that `debezium pipeline logs --stream` does not support authentication yet, while `debezium pipeline logs` does.
+(https://github.com/debezium/dbz/issues/3075[dbz#3075])
+
+[source,bash]
+----
+# Sign in through your identity provider
+debezium auth login --issuer https://keycloak.example.com/realms/dmp --client-id dbz-cli
+
+# List the stored sessions and check that they are still valid
+debezium auth status --verify
+
+# Sign out
+debezium auth logout
+----
+
+[id="new-features-and-improvements-debezium-cockroachdb"]
+=== Debezium for CockroachDB
+
+==== Source timestamps reflect the time of each change
+
+The `ts_ms`, `ts_us`, and `ts_ns` fields in the `source` block now contain the time at which CockroachDB committed the change.
+Previously, they contained the time of the last checkpoint that the connector received.
+All events between two checkpoints shared the same value, which was older than the actual change.
+
+This matches the behavior of the other Debezium connectors, and it makes lag metrics that are based on these timestamps more accurate.
+For rows from an initial scan, the fields contain the time of the scan.
+When CockroachDB does not provide a time for a row, for example with `snapshot.mode` set to `initial_only`, the connector uses the checkpoint time as before.
+
+If your consumers rely on these fields to follow checkpoints, we recommend using `source.resolved_ts` instead, which is now populated.
+(https://github.com/debezium/dbz/issues/2925[dbz#2925], https://github.com/debezium/dbz/issues/3270[dbz#3270])
+
+[id="other-changes"]
+== Other fixes
+
+// [Debezium Core]
+* Several transforms replace `NULL` values with the column's default value, including `StringifyFields`, `VectorToJsonConverter`, `GeometryFormatTransformer`, `SwapGeometryCoordinates`, and `DecisionToHeaders` (https://github.com/debezium/dbz/issues/3215[dbz#3215], https://github.com/debezium/dbz/issues/3229[dbz#3229], https://github.com/debezium/dbz/issues/3268[dbz#3268], https://github.com/debezium/dbz/issues/3300[dbz#3300])
+// [Debezium for Oracle]
+* A LogMiner row with an all-zero transaction id creates a transaction that never ends and holds back the offset (https://github.com/debezium/dbz/issues/2683[dbz#2683])
+* Transactions that were in progress at the snapshot are missing from the streaming offsets, so a connector configured to capture them loses their earlier changes after a restart (https://github.com/debezium/dbz/issues/2713[dbz#2713], https://github.com/debezium/dbz/issues/2779[dbz#2779])
+* `ROLLBACK TO SAVEPOINT` is not applied to index-organized tables, so changes that were rolled back are emitted (https://github.com/debezium/dbz/issues/2785[dbz#2785])
+* Streaming stalls when LogMiner returns a large number of rollback events that match no buffered change (https://github.com/debezium/dbz/issues/3192[dbz#3192])
+// [Debezium JDBC sink]
+* The JDBC sink fails to start in Debezium Server because Byte Buddy is missing at runtime (https://github.com/debezium/dbz/issues/3282[dbz#3282])
+// [Debezium Operator]
+* The schema reference shows an annotation instead of the type for fields with constraints (https://github.com/debezium/dbz/issues/3213[dbz#3213])
+// [Debezium Platform]
+* The pipeline log API returns `504 Gateway Time-out` after the first few requests (https://github.com/debezium/dbz/issues/1463[dbz#1463])
+// [Debezium Server]
+* The RabbitMQ Stream sink ignores most connection options, which can now be configured and are documented (https://github.com/debezium/dbz/issues/1289[dbz#1289])
+* Event Hubs sink throughput drops when records have many different keys, which the new opt-in `keypartition` value of `debezium.sink.eventhubs.dynamicpartitionrouting` avoids by batching events by partition (https://github.com/debezium/dbz/issues/3210[dbz#3210])
+* The Event Hubs sink throws a `NullPointerException` for records without a partition when `dynamicpartitionrouting` is set to `partitionid` (https://github.com/debezium/dbz/issues/3211[dbz#3211])
+* The Pulsar sink can lose events when some sends in a batch fail, because offsets of later records are committed (https://github.com/debezium/dbz/issues/3222[dbz#3222])
+// [Debezium for CockroachDB]
+* Setting `provide.transaction.metadata` to `true` fails every event with a `NullPointerException`, and is now reported as a configuration error because CockroachDB does not provide this information (https://github.com/debezium/dbz/issues/3269[dbz#3269])
+* An incremental snapshot skips a table when CockroachDB cancels the query of a closed session (https://github.com/debezium/dbz/issues/3272[dbz#3272])
+* Sink URI parameters, which can include credentials, are now masked in log and error messages, and the sink's TLS files are checked for valid PEM content (https://github.com/debezium/dbz/issues/3280[dbz#3280])
+// [Debezium for IBMi]
+* The `from.ccsid` and `to.ccsid` options are not applied to `CHAR` and `VARCHAR FOR BIT DATA` columns during streaming (https://github.com/debezium/dbz/issues/2955[dbz#2955])
+* The secure journal connection cannot use a custom truststore, which can now be set with `journal.ssl.truststore.location` and `journal.ssl.truststore.password` (https://github.com/debezium/dbz/issues/3187[dbz#3187])
+* The connector reads too far ahead when the journal receiver changes, which causes an `InvalidPositionException` (`CPF7054`) (https://github.com/debezium/dbz/issues/3281[dbz#3281])
+// [Container Images]
+* Published image tags, such as `connect:3.7.0.Final`, pick up a newer base OS and JDK major version when they are rebuilt, so the base image is now versioned for each release series (https://github.com/debezium/dbz/issues/3188[dbz#3188])
+* The PostgreSQL 19 images are built from PostgreSQL 19 beta 4 instead of the GA release (https://github.com/debezium/dbz/issues/3276[dbz#3276])
+
+In total, https://github.com/orgs/debezium/projects/5/views/6?query=sort%3Aupdated-desc+is%3Aopen&filterQuery=status%3AReleased+iteration%3A3.8.0.CR1[43 issues] were resolved in Debezium 3.8.0.CR1.
+The list of changes can also be found in our link:/releases/3.8/release-notes#release-3.8.0-cr1[release notes].
+
+A big thank you to all the contributors from the community who worked diligently on this release:
+ +
+https://github.com/arkhipovantony-java[Anton Arkhipov],
+https://github.com/bhuvan-somisetty[Bhuvan Somisetty],
+https://github.com/Naros[Chris Cranford],
+https://github.com/GaribKarimli[Garib Karimli],
+https://github.com/hjiang99[Hong Jiang],
+https://github.com/indraraj[Indra Shukla],
+https://github.com/jpechane[Jiri Pechanec],
+https://github.com/j88753452-lab[Jona J],
+https://github.com/mfvitale[Mario Fiore Vitale],
+https://github.com/martinzuern[Martin Zuern],
+https://github.com/pxcamus[Philippe Camus],
+https://github.com/rk3rn3r[René Kerner],
+https://github.com/roldanbob[Robert Roldan],
+https://github.com/sundongkim-dev[Sundong Kim],
+https://github.com/ThomasVerhoeven1998[Thomas Verhoeven],
+https://github.com/varunnthakuur[Varun Thakur],
+https://github.com/villetah[Ville Tähkävuori],
+https://github.com/viragtripathi[Virag Tripathi],
+https://github.com/vjuranek[Vojtech Juranek],
+https://github.com/wagnercsantos[Wagner Santos],
+https://github.com/anlowee[xiaochong], and
+https://github.com/ZdravkoDonev-redis[Zdravko Donev]!
