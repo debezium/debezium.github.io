@@ -1,0 +1,404 @@
+---
+layout: post
+title: Streaming Debezium Changes to BigQuery CDC with Apache Beam
+date: 2026-12-30
+tags: [ apache-beam, streaming, batch, etl, integration ]
+author: ilyasahsan
+---
+
+== What's new in Apache Beam 2.78.0
+
+Starting with Apache Beam 2.78.0, you can stream Debezium changes to https://docs.cloud.google.com/bigquery/docs/change-data-capture[BigQuery CDC].
+Beam's DebeziumIO connector can include https://github.com/apache/beam/pull/40702[the full metadata], so BigQuery can apply upserts and deletes in order.
+Up to 2.77.0, pipelines link:/blog/2026/10/21/native-support-for-debezium-in-apache-beam/[appended changes to a log] that needed cleanup before reporting.
+
++++<!-- more -->+++
+
+This https://github.com/debezium/debezium-examples/blob/main/apache-beam/README_MySQL_to_BigQuery_CDC.md[complete example] keeps a BigQuery table in sync with a MySQL table.
+
+[source.animated,mermaid]
+----
+graph LR
+    subgraph S[Source System]
+        DB[(MySQL)]
+    end
+    DB e1@-->|binlog| DC[DebeziumIO]
+    subgraph BEAM[Apache Beam]
+        DC e2@--> TS[Transform]
+        TS e3@-->|TableRow| BI[BigQueryIO]
+    end
+    subgraph T[Target System]
+        BQ[(BigQuery)]
+    end
+    BI e4@-->|upsert / delete| BQ
+    e1@{ animate: true }
+    e2@{ animate: true }
+    e3@{ animate: true }
+    e4@{ animate: true }
+----
+
+== Build the pipeline
+
+The complete code is in https://github.com/debezium/debezium-examples/blob/main/apache-beam/src/main/java/io/debezium/examples/apache/beam/MySQLToBigQueryCDC.java[`MySQLToBigQueryCDC.java`].
+It needs Apache Beam 2.78.0 or later, and uses Debezium 3.5.2.Final.
+
+The pipeline is a chain of three steps:
+
+[source,java]
+----
+pipeline
+    .apply("ReadDatabaseEvents", ...)   // Step 1: read change events with Debezium
+    .apply("TransformToTableRow", ...)  // Step 2: transform the records into TableRow
+    .apply("WriteToBigQuery", ...);     // Step 3: sink TableRow to BigQuery
+----
+
+=== Step 1: Read change events with Debezium
+
+[source,java]
+----
+// Step 1. Read change events with Debezium
+.apply("ReadDatabaseEvents", DebeziumIO.readAsJson()
+    .withConnectorConfiguration(ConnectorConfiguration.create()
+        .withConnectorClass(MySqlConnector.class)
+        .withHostName("localhost")
+        .withPort("3306")
+        .withUsername("debezium")
+        .withPassword("dbz")
+        .withConnectionProperty("database.server.id", "184054")
+        .withConnectionProperty("database.include.list", "inventory")
+        .withConnectionProperty("table.include.list", "inventory.customers")
+        .withConnectionProperty("include.schema.changes", "false")
+        .withConnectionProperty("snapshot.mode", "always")
+        .withConnectionProperty("snapshot.locking.mode", "none")
+        .withConnectionProperty("tombstones.on.delete", "false")
+    )
+    .withFullMetadata(true)
+    .withCoder(StringUtf8Coder.of()))
+----
+
+The important line is `withFullMetadata(true)`.
+It is off by default, and it adds the operation (`op`) and all the Debezium `source` fields to each event.
+
+As a result, each operation now looks like this (shortened):
+
+++++
+<style>
+.dbz-doc table.cdc-events > thead > tr > th.tableblock,
+.dbz-doc table.cdc-events > tbody > tr > td.tableblock { padding: 0.35rem; }
+.dbz-doc .cdc-events .listingblock { margin: 0; }
+.dbz-doc .cdc-events pre { padding: 0; border: 0; background: none; font-size: 10.5px; }
+.dbz-doc .cdc-events pre code { font-size: inherit; }
+</style>
+++++
+
+[.cdc-events,cols="4*a",options="header"]
+|===
+|Read (`r`) |Create (`c`) |Update (`u`) |Delete (`d`)
+
+|
+[source,json]
+----
+{
+  "metadata": {
+    "connector": "mysql",
+    "version": "3.5.2.Final",
+    "name": "beam-debezium-...",
+    "database": "inventory",
+    "schema": "mysql-bin.000003",
+    "table": "customers",
+    "op": "r",
+    "ts_ms": 1798644912000,
+    "snapshot": "last",
+    "sequence": null,
+    "ts_us": 1798644912000000,
+    "ts_ns": 1798644912000000000,
+    "server_id": 0,
+    "gtid": null,
+    "file": "mysql-bin.000003",
+    "pos": 157,
+    "row": 0,
+    "thread": null,
+    "query": null
+  },
+  "before": null,
+  "after": { ... }
+}
+----
+
+|
+[source,json]
+----
+{
+  "metadata": {
+    "connector": "mysql",
+    "version": "3.5.2.Final",
+    "name": "beam-debezium-...",
+    "database": "inventory",
+    "schema": "mysql-bin.000003",
+    "table": "customers",
+    "op": "c",
+    "ts_ms": 1798642634000,
+    "snapshot": "false",
+    "sequence": null,
+    "ts_us": 1798642634000000,
+    "ts_ns": 1798642634000000000,
+    "server_id": 223344,
+    "gtid": null,
+    "file": "mysql-bin.000003",
+    "pos": 392,
+    "row": 0,
+    "thread": 40,
+    "query": null
+  },
+  "before": null,
+  "after": { ... }
+}
+----
+
+|
+[source,json]
+----
+{
+  "metadata": {
+    "connector": "mysql",
+    "version": "3.5.2.Final",
+    "name": "beam-debezium-...",
+    "database": "inventory",
+    "schema": "mysql-bin.000003",
+    "table": "customers",
+    "op": "u",
+    "ts_ms": 1798645026000,
+    "snapshot": "false",
+    "sequence": null,
+    "ts_us": 1798645026000000,
+    "ts_ns": 1798645026000000000,
+    "server_id": 223344,
+    "gtid": null,
+    "file": "mysql-bin.000003",
+    "pos": 401,
+    "row": 0,
+    "thread": 245,
+    "query": null
+  },
+  "before": { ... },
+  "after": { ... }
+}
+----
+
+|
+[source,json]
+----
+{
+  "metadata": {
+    "connector": "mysql",
+    "version": "3.5.2.Final",
+    "name": "beam-debezium-...",
+    "database": "inventory",
+    "schema": "mysql-bin.000003",
+    "table": "customers",
+    "op": "d",
+    "ts_ms": 1798642640000,
+    "snapshot": "false",
+    "sequence": null,
+    "ts_us": 1798642640000000,
+    "ts_ns": 1798642640000000000,
+    "server_id": 223344,
+    "gtid": null,
+    "file": "mysql-bin.000003",
+    "pos": 1122,
+    "row": 0,
+    "thread": 66,
+    "query": null
+  },
+  "before": { ... },
+  "after": null
+}
+----
+|===
+
+Two parts matter for BigQuery CDC: `op` tells us what happened, and `file`, `pos`, and `row` tell us in which order.
+
+=== Step 2: Transform the records into TableRow
+
+Debezium sends link:/documentation/reference/stable/connectors/mysql.html#mysql-events[read, create, update, and delete events], but BigQuery CDC accepts only https://docs.cloud.google.com/bigquery/docs/change-data-capture#specify_changes_to_existing_records[`UPSERT` and `DELETE`].
+So deletes stay `DELETE`, and everything else becomes `UPSERT`.
+
+Before that, the code labels each row with Beam's https://github.com/apache/beam/blob/v2.78.0/sdks/java/core/src/main/java/org/apache/beam/sdk/values/ValueKind.java[`ValueKind`], which says what happened to it: `INSERT` for a read or create, `UPDATE_AFTER` for an update (the row as it looks after the change), and `DELETE` for a delete.
+Step 3 then turns `INSERT` and `UPDATE_AFTER` into `UPSERT`.
+
+[source,java]
+----
+// Step 2. Transform the records into TableRow
+.apply("TransformToTableRow", ParDo.of(new DoFn<String, TableRow>() {
+  @ProcessElement
+  public void processElement(ProcessContext processContext, OutputReceiver<TableRow> outputReceiver) throws IOException {
+    JsonNode payload = MAPPER.readTree(processContext.element());
+    JsonNode metadata = payload.path("metadata");
+    String op = metadata.path("op").asText();
+
+    JsonNode fields;
+    ValueKind valueKind;
+    switch (op) {
+      case "r":
+      case "c":
+        fields = payload.path("after").path("fields");
+        valueKind = ValueKind.INSERT;
+        break;
+      case "u":
+        fields = payload.path("after").path("fields");
+        valueKind = ValueKind.UPDATE_AFTER;
+        break;
+      case "d":
+        fields = payload.path("before").path("fields");
+        valueKind = ValueKind.DELETE;
+        break;
+      default:
+        log.warn("Skipping unknown operation '{}': {}", op, payload);
+        return;
+    }
+    TableRow tableRow = new TableRow()
+        .set("id", fields.path("id").asLong())
+        .set("first_name", fields.path("first_name").asText(null))
+        .set("last_name", fields.path("last_name").asText(null))
+        .set("email", fields.path("email").asText(null))
+        .set(OP_TYPE, valueKind.name())
+        .set(SEQ_NUM, changeSequenceNumber(metadata));
+
+    outputReceiver.builder(tableRow).setValueKind(valueKind).output();
+  }
+}))
+----
+
+BigQuery also needs to know the order of the changes.
+It follows the source order only if we send a `_CHANGE_SEQUENCE_NUMBER`.
+Without it, the row that arrives last wins, even if it is older.
+
+For MySQL, we build this number from the binlog file, `pos`, and `row`, each written in hexadecimal:
+
+[source,java]
+----
+private static String changeSequenceNumber(JsonNode metadata) {
+  String file = metadata.path("file").asText(); // e.g. mysql-bin.000003
+  long fileIndex = Long.parseLong(file.substring(file.lastIndexOf('.') + 1));
+  return Long.toHexString(fileIndex)
+      + "/" + Long.toHexString(metadata.path("pos").asLong())
+      + "/" + Long.toHexString(metadata.path("row").asLong());
+}
+----
+
+As a result, the events above become these rows (shortened):
+
+[.cdc-events,cols="4*a",options="header"]
+|===
+|Read (`r`) |Create (`c`) |Update (`u`) |Delete (`d`)
+
+|
+[source,json]
+----
+{
+  "id": 1004,
+  "first_name": "Anne",
+  "last_name": "Kretchmar",
+  "email": "annek@...",
+  "op_type": "INSERT",
+  "seq_num": "3/9d/0"
+}
+----
+
+|
+[source,json]
+----
+{
+  "id": 1005,
+  "first_name": "John",
+  "last_name": "Doe",
+  "email": "john.doe@...",
+  "op_type": "INSERT",
+  "seq_num": "3/188/0"
+}
+----
+
+|
+[source,json]
+----
+{
+  "id": 1001,
+  "first_name": "Sally",
+  "last_name": "Thomas",
+  "email": "sally.thomas@...",
+  "op_type": "UPDATE_AFTER",
+  "seq_num": "3/191/0"
+}
+----
+
+|
+[source,json]
+----
+{
+  "id": 1005,
+  "first_name": "John",
+  "last_name": "Doe",
+  "email": "john.updated@...",
+  "op_type": "DELETE",
+  "seq_num": "3/462/0"
+}
+----
+|===
+
+`op_type` and `seq_num` are helper fields.
+Step 3 uses them to tell BigQuery how to apply the row.
+
+=== Step 3: Sink TableRow to BigQuery
+
+[source,java]
+----
+// Step 3. Sink TableRow to BigQuery
+.apply("WriteToBigQuery", BigQueryIO.writeTableRows()
+    .to(new TableReference()
+        .setProjectId(options.getProject())
+        .setDatasetId(options.getDataset())
+        .setTableId("customers"))
+    .withTableDescription("Customer names and emails")
+    .withFormatFunction(row -> {
+      TableRow columns = row.clone();
+      columns.remove(OP_TYPE);
+      columns.remove(SEQ_NUM);
+      return columns;
+    })
+    .withoutValidation()
+    .withCreateDisposition(BigQueryIO.Write.CreateDisposition.CREATE_IF_NEEDED)
+    .withSchema(tableSchema)
+    .withPrimaryKey(Collections.singletonList("id"))
+    .withWriteDisposition(BigQueryIO.Write.WriteDisposition.WRITE_APPEND)
+    .withRowMutationInformationFn(row -> RowMutationInformation.of(
+        ValueKind.DELETE.name().equals(row.get(OP_TYPE))
+            ? RowMutationInformation.MutationType.DELETE
+            : RowMutationInformation.MutationType.UPSERT,
+        row.get(SEQ_NUM).toString()))
+    .withMethod(BigQueryIO.Write.Method.STORAGE_API_AT_LEAST_ONCE));
+----
+
+BigQuery CDC needs three settings:
+
+* `withPrimaryKey(...)` tells BigQuery which row to change.
+* `withRowMutationInformationFn(...)` tells it what to do: delete the row if `op_type` is `DELETE`, otherwise upsert it. `seq_num` makes sure the newest change wins.
+* `STORAGE_API_AT_LEAST_ONCE` is the only write method that supports https://github.com/apache/beam/blob/v2.78.0/sdks/java/io/google-cloud-platform/src/main/java/org/apache/beam/sdk/io/gcp/bigquery/BigQueryIO.java#L510-L528[upserts and deletes].
+
+== Run the pipeline
+
+The following video shows the pipeline in action:
+
+++++
+<div class="responsive-video">
+<iframe width="1600" height="900" src="https://www.youtube.com/embed/COYashYyxB4" title="Streaming Debezium changes to BigQuery CDC with Apache Beam" frameborder="0" allowfullscreen></iframe>
+</div>
+++++
+
+== The result
+
+By streaming Debezium events to BigQuery CDC, the BigQuery table stays in sync with the source table.
+Debezium captures every insert, update, and delete, and BigQuery applies each one to the matching row in the right order.
+
+== Wrapping up
+
+With full metadata in Apache Beam 2.78.0, you can stream Debezium changes straight to BigQuery CDC, and you no longer need a separate job to clean up a change log.
